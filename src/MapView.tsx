@@ -5,6 +5,7 @@ import type { CamdenDatasets, LngLat } from "@/types/safestride";
 import type { Layers } from "@/store";
 import { CAMDEN_CENTER, havenOpenNow } from "@/lib/movana";
 import { C, pinHtml } from "@/ui";
+import { MAP_ICONS, svgUri } from "@/mapIcons";
 
 /*
  * Basemap: Camden from OpenStreetMap (© OpenStreetMap contributors), bundled as vector tiles in
@@ -202,6 +203,8 @@ interface Props {
   date: Date;
   onLongPress?: (c: LngLat) => void;
   onRouteClick?: (id: string) => void;
+  /** Night map (emergency safety tracking): darker basemap, lit streets shown */
+  night?: boolean;
   style?: React.CSSProperties;
 }
 
@@ -250,8 +253,12 @@ export default function MapView(p: Props) {
         .addTo(map);
     };
     map.on("style.load", () => {
-      addOverlayLayers(map);
-      setReady((r) => r + 1);
+      // Station / bus symbols must be in the style before their layers draw
+      loadIcons(map).finally(() => {
+        if (mapRef.current !== map) return;
+        addOverlayLayers(map);
+        setReady((r) => r + 1);
+      });
     });
     map.on("click", "routes-hit", (e) => {
       const id = e.features?.[0]?.properties?.id;
@@ -308,7 +315,8 @@ export default function MapView(p: Props) {
     setData(map, "bikes", d.bikeTheft);
     setData(map, "steps", d.steps);
     const L = p.layers;
-    vis(map, ["night-shade", "lights-heat"], L.streetLights);
+    vis(map, ["night-shade"], L.streetLights && !p.night);
+    vis(map, ["lights-heat"], L.streetLights || !!p.night);
     vis(map, ["crime-heat"], L.crimeHotspots);
     vis(map, ["snatch-circles"], L.phoneSnatches);
     vis(map, ["noise-circles"], L.loudRoads);
@@ -316,7 +324,15 @@ export default function MapView(p: Props) {
     vis(map, ["steps-circles"], L.steps);
     vis(map, ["stations", "station-labels"], L.tubeRail);
     vis(map, ["bus-stops", "bus-stop-letters"], L.busStops);
-  }, [ready, p.datasets, p.layers]);
+  }, [ready, p.datasets, p.layers, p.night]);
+
+  /* night map */
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !ready) return;
+    const pal = p.night ? NIGHT : DAY;
+    for (const [layer, prop, v] of pal) if (map.getLayer(layer)) map.setPaintProperty(layer, prop, v);
+  }, [ready, p.night]);
 
   /* public transport */
   useEffect(() => {
@@ -467,6 +483,66 @@ function vis(map: MlMap, ids: string[], on: boolean) {
   for (const id of ids) if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", on ? "visible" : "none");
 }
 
+const iconImages = new Map<string, Promise<HTMLImageElement>>();
+function loadIcons(map: MlMap): Promise<unknown> {
+  return Promise.all(
+    Object.entries(MAP_ICONS).map(([id, svg]) => {
+      let pr = iconImages.get(id);
+      if (!pr) {
+        pr = new Promise<HTMLImageElement>((res, rej) => {
+          const img = new Image();
+          img.onload = () => res(img);
+          img.onerror = rej;
+          img.src = svgUri(svg);
+        });
+        iconImages.set(id, pr);
+      }
+      return pr.then((img) => {
+        if (!map.hasImage(id)) map.addImage(id, img, { pixelRatio: 1 });
+      });
+    }),
+  );
+}
+
+/* Night map palette (emergency safety tracking → Night map); DAY restores the movanaStyle() values */
+type Paint = [string, string, unknown];
+const NIGHT: Paint[] = [
+  ["background", "background-color", "#1B2622"],
+  ["green", "fill-color", "#1F3329"],
+  ["water-area", "fill-color", "#15303D"],
+  ["water-line", "line-color", "#15303D"],
+  ["buildings", "fill-color", "#26332E"],
+  ["buildings", "fill-outline-color", "#30403A"],
+  ["rail", "line-color", "#4A5C54"],
+  ["roads-casing", "line-color", "#2C3A35"],
+  ["roads", "line-color", "#46564F"],
+  ["paths", "line-color", "#3A4943"],
+  ["road-labels", "text-color", "#C9D6CF"],
+  ["road-labels", "text-halo-color", "#1B2622"],
+  ["water-labels", "text-color", "#8DB9CE"],
+  ["water-labels", "text-halo-color", "#15303D"],
+  ["station-labels", "text-color", "#E6EFE8"],
+  ["station-labels", "text-halo-color", "#1B2622"],
+];
+const DAY: Paint[] = [
+  ["background", "background-color", C.land],
+  ["green", "fill-color", C.park],
+  ["water-area", "fill-color", C.water],
+  ["water-line", "line-color", C.water],
+  ["buildings", "fill-color", "#DCE7DF"],
+  ["buildings", "fill-outline-color", "#CBDBD1"],
+  ["rail", "line-color", "#B9C9BF"],
+  ["roads-casing", "line-color", "#D3E0D7"],
+  ["roads", "line-color", "#FFFFFF"],
+  ["paths", "line-color", "#FFFFFF"],
+  ["road-labels", "text-color", C.muted],
+  ["road-labels", "text-halo-color", "#FFFFFF"],
+  ["water-labels", "text-color", "#4F8CA8"],
+  ["water-labels", "text-halo-color", C.water],
+  ["station-labels", "text-color", C.blueDeep],
+  ["station-labels", "text-halo-color", "#fff"],
+];
+
 function addOverlayLayers(map: MlMap) {
   for (const id of ["lights", "crimes", "noise", "bikes", "steps", "routes", "stations", "busstops"]) {
     if (!map.getSource(id)) map.addSource(id, { type: "geojson", data: EMPTY });
@@ -533,38 +609,44 @@ function addOverlayLayers(map: MlMap) {
     layout: none,
     paint: { "circle-color": C.amber, "circle-radius": ["interpolate", ["linear"], ["zoom"], 12, 2.5, 16, 6], "circle-stroke-color": C.ink, "circle-stroke-width": 1 },
   });
-  // Public transport (OpenStreetMap): stations as Movana roundels, bus stops as small pins
+  // Public transport (OpenStreetMap): TfL-style symbols (src/mapIcons.ts)
   map.addLayer({
     id: "bus-stops",
-    type: "circle",
+    type: "symbol",
     source: "busstops",
-    layout: none,
     minzoom: 14,
-    paint: {
-      "circle-color": C.terracotta,
-      "circle-radius": ["interpolate", ["linear"], ["zoom"], 14, 3, 17, 8],
-      "circle-stroke-color": "#fff",
-      "circle-stroke-width": ["interpolate", ["linear"], ["zoom"], 14, 1, 17, 2],
+    layout: {
+      visibility: "none",
+      "icon-image": "icon-bus",
+      "icon-size": ["interpolate", ["linear"], ["zoom"], 14, 0.28, 17, 0.5],
+      "icon-allow-overlap": true,
     },
   });
   map.addLayer({
     id: "bus-stop-letters",
     type: "symbol",
     source: "busstops",
-    layout: { visibility: "none", "text-field": ["get", "r"], "text-font": FONT_STACK, "text-size": 9, "text-allow-overlap": true },
+    layout: {
+      visibility: "none",
+      "text-field": ["get", "r"],
+      "text-font": FONT_STACK,
+      "text-size": 10,
+      "text-offset": [0, 1.2],
+      "text-anchor": "top",
+      "text-allow-overlap": false,
+    },
     minzoom: 16.5,
-    paint: { "text-color": "#fff" },
+    paint: { "text-color": "#B01C18", "text-halo-color": "#fff", "text-halo-width": 1.4 },
   });
   map.addLayer({
     id: "stations",
-    type: "circle",
+    type: "symbol",
     source: "stations",
-    layout: none,
-    paint: {
-      "circle-color": "#fff",
-      "circle-radius": ["interpolate", ["linear"], ["zoom"], 12, 4, 16, 9],
-      "circle-stroke-color": ["match", ["get", "k"], "tube", C.blueDeep, "overground", "#A6791F", C.forest],
-      "circle-stroke-width": ["interpolate", ["linear"], ["zoom"], 12, 2.5, 16, 4.5],
+    layout: {
+      visibility: "none",
+      "icon-image": ["match", ["get", "k"], "tube", "icon-tube", "overground", "icon-overground", "icon-rail"],
+      "icon-size": ["interpolate", ["linear"], ["zoom"], 12, 0.32, 16, 0.6],
+      "icon-allow-overlap": true,
     },
   });
   map.addLayer({
@@ -577,7 +659,8 @@ function addOverlayLayers(map: MlMap) {
       "text-field": ["get", "n"],
       "text-font": FONT_STACK,
       "text-size": ["interpolate", ["linear"], ["zoom"], 13, 10, 17, 13],
-      "text-offset": [0, 1.3],
+      // keep the name clear of the symbol, which grows with zoom
+      "text-offset": ["interpolate", ["linear"], ["zoom"], 13, ["literal", [0, 0.9]], 16, ["literal", [0, 1.6]], 18, ["literal", [0, 1.8]]],
       "text-anchor": "top",
       "text-max-width": 8,
     },

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useApp, type Data, type TripTime } from "@/App";
 import MapView, { type MapPin, type MapRoute } from "@/MapView";
-import { pointAlongLine, distM, bearingDeg, progressAlongLine } from "@/lib/geo";
+import { pointAlongLine, distM, bearingDeg, progressAlongLine, nextManeuver, isDark } from "@/lib/geo";
 import { computeFollowedForwardReroute } from "@/lib/routeScoring";
 import { routeForward } from "@/lib/router";
 import {
+  CAMDEN_CENTER,
   formatClock,
   formatDistance,
   inCamden,
@@ -25,7 +26,8 @@ import type { ActiveGuidance, LngLat, ProfilePrefs, RouteVariant } from "@/types
 import type { NeedFlags, RouteChoice } from "@/lib/movana";
 import type { HavenLayer, Layers, PlacePoint } from "@/store";
 import { TagPicker } from "@/screens/Group";
-import { C, FONT, Icon, Sheet, TILES, chip, inputStyle, outlineBtn, primaryBtn, type TileId } from "@/ui";
+import { C, FONT, Icon, PIN, Sheet, TILES, chip, inputStyle, outlineBtn, pinHtml, primaryBtn, type TileId } from "@/ui";
+import { MAP_ICONS, svgUri, type MapIconId } from "@/mapIcons";
 
 export type MovanaReport = CommunityReport & { movanaType?: TileId };
 
@@ -69,10 +71,54 @@ export default function NavigateScreen() {
   const [longPress, setLongPress] = useState<LngLat | null>(null);
   const [reportAt, setReportAt] = useState<LngLat | null>(null);
   const [sheetH, setSheetH] = useState<number | null>(null);
+
+  /* ---------- Emergency safety tracking (opt-in: Profile › Emergency safety tracking) ---------- */
+  const sf = state.safety;
+  const [helpPrefill, setHelpPrefill] = useState<string | null>(null);
+  const [askOk, setAskOk] = useState(false);
+  const [sos, setSos] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const say = useRef<(text: string, buzz?: number[]) => void>(() => undefined);
+  say.current = (text, buzz) => {
+    if (!sf.enabled) return;
+    if (sf.vibrate && buzz && "vibrate" in navigator) navigator.vibrate(buzz);
+    if (sf.voice && !muted && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = "en-GB";
+      window.speechSynthesis.speak(u);
+    }
+  };
+  const checkIn = sf.enabled && sf.checkIn ? state.safetyCheckIn : null;
+  const clearCheckIn = (msg?: string) => {
+    update((s) => ({ ...s, safetyCheckIn: null }));
+    setAskOk(false);
+    if (msg) toast(msg);
+  };
+  // Past the check-in time: ask "Are you OK?"
+  useEffect(() => {
+    if (!checkIn) return;
+    const tick = () => {
+      if (Date.now() > checkIn.deadline) setAskOk(true);
+    };
+    tick();
+    const t = window.setInterval(tick, 5000);
+    return () => window.clearInterval(t);
+  }, [checkIn]);
+  const lastLocLink = () => {
+    const c = gpsWalker ?? app.location ?? walker ?? originPoint;
+    return c ? `https://www.openstreetmap.org/?mlat=${c[1].toFixed(5)}&mlon=${c[0].toFixed(5)}#map=18/${c[1].toFixed(5)}/${c[0].toFixed(5)}` : "unknown";
+  };
+  const openHelp = (prefill: string | null) => {
+    setHelpPrefill(prefill);
+    setNavSheet("help");
+  };
+  const night = sf.enabled && (sf.nightMap === "on" || (sf.nightMap === "auto" && isDark(now, CAMDEN_CENTER[1], CAMDEN_CENTER[0])));
   const [reportDraft, setReportDraft] = useState("");
   const [guidance, setGuidance] = useState<{ g: ActiveGuidance; path: RouteVariant | null } | null>(null);
   const anim = useRef<number>();
   const watchId = useRef<number>();
+  const rerouteFrom = useRef<LngLat | null>(null);
 
   const walker: LngLat | null = gpsWalker ?? (walkT !== null && selected ? pointAlongLine(selected.route.coordinates, walkT) : null);
   const live = gpsWalker !== null;
@@ -133,6 +179,8 @@ export default function NavigateScreen() {
   useEffect(() => stop, []);
 
   const arrive = (v: ScoredVariant) => {
+    if (gpsWalker !== null || watchId.current !== undefined) say.current("You have arrived.", [300]);
+    if (state.safetyCheckIn) clearCheckIn("You arrived. Check-in closed.");
     stop();
     setFinishedInfo(v);
     setNavSheet("feedback");
@@ -158,6 +206,10 @@ export default function NavigateScreen() {
     setGpsWalker(here);
     setWalkT(0);
     toast("Navigating with your live location");
+    if (sf.enabled && sf.checkIn) {
+      const deadline = Date.now() + (selected.analysis.durationMin + sf.bufferMin) * 60_000;
+      update((s) => ({ ...s, safetyCheckIn: { deadline, destination: to.name } }));
+    }
     watchId.current = navigator.geolocation.watchPosition(
       (p) => {
         const c: LngLat = [p.coords.longitude, p.coords.latitude];
@@ -169,8 +221,10 @@ export default function NavigateScreen() {
         // Off the route by more than 50 m: re-plan from here (at most every 20 s)
         if (pr.offM > 50 && Date.now() - lastReroute.current > 20_000) {
           lastReroute.current = Date.now();
+          rerouteFrom.current = c;
           app.setTrip({ name: "My location", coords: c }, to);
           toast("Rerouting from your location");
+          say.current("You've left the route. Rerouting.", [400, 100, 400]);
           setWalkT(0);
           return;
         }
@@ -186,6 +240,34 @@ export default function NavigateScreen() {
       { enableHighAccuracy: true, maximumAge: 5000 },
     );
   };
+
+  // Spoken / vibrating directions while navigating with live location
+  const spoken = useRef<{ idx: number; near: boolean }>({ idx: -1, near: false });
+  useEffect(() => {
+    if (gpsWalker === null || !selected || walkT === null) {
+      spoken.current = { idx: -1, near: false };
+      return;
+    }
+    const n = nextManeuver(selected.route.steps, selected.route.distanceM, walkT);
+    if (!n) return;
+    if (n.index !== spoken.current.idx) {
+      spoken.current = { idx: n.index, near: false };
+      say.current(n.inM > 40 ? `In ${Math.round(n.inM / 10) * 10} metres, ${n.instruction}` : n.instruction);
+    } else if (!spoken.current.near && n.inM < 30) {
+      spoken.current.near = true;
+      say.current(n.instruction, [120, 60, 120]);
+    }
+  }, [gpsWalker, walkT, selected]);
+  // After a reroute (new route from where you are), move the check-in to the new arrival time + buffer.
+  // Only for a real reroute: standing still or re-planning the same trip never pushes the check-in back.
+  useEffect(() => {
+    const at = rerouteFrom.current;
+    if (!at || !checkIn || !selected || distM(selected.route.coordinates[0]!, at) > 60) return;
+    rerouteFrom.current = null;
+    const eta = Date.now() + (selected.analysis.durationMin + sf.bufferMin) * 60_000;
+    if (eta > checkIn.deadline) update((s) => ({ ...s, safetyCheckIn: s.safetyCheckIn ? { ...s.safetyCheckIn, deadline: eta } : null }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected]);
 
   /* Preview: an animated walk along the route, only when you ask for it */
   const preview = () => {
@@ -301,6 +383,7 @@ export default function NavigateScreen() {
         fitKey={fitKey}
         padding={navSheet === "needs" ? { top: 120, bottom: 600 } : { top: 230, bottom: 420 }}
         date={now}
+        night={night}
         onLongPress={(c) => (inCamden(c) ? setLongPress(c) : toast("Movana covers Camden for now"))}
       />
 
@@ -333,6 +416,12 @@ export default function NavigateScreen() {
       {/* Quick actions: one row that always sits just above the route sheet (choose them in Profile) */}
       {showMain && !guidance && sheetH !== null && state.navButtons.length > 0 && (
         <div style={{ position: "absolute", right: 12, left: 12, bottom: 76 + sheetH + 10, display: "flex", justifyContent: "flex-end", gap: 8, zIndex: 26, pointerEvents: "none", transition: "bottom .25s ease" }}>
+          {sf.enabled && sf.voice && live && (
+            <button aria-label={muted ? "Unmute spoken directions" : "Mute spoken directions"} aria-pressed={muted} onClick={() => setMuted((m) => !m)} style={dockBtn("#fff", C.blueDeep)}>
+              <span style={{ fontSize: 20, lineHeight: 1 }}>{muted ? "🔇" : "🔊"}</span>
+              {muted ? "Muted" : "Voice"}
+            </button>
+          )}
           {state.navButtons.includes("followed") && (
             <button aria-label="I feel followed" onClick={feelFollowed} style={{ ...dockBtn("#fff", C.terracotta), border: `2px solid ${C.terracotta}` }}>
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -360,10 +449,7 @@ export default function NavigateScreen() {
             </button>
           )}
           {state.navButtons.includes("help") && (
-            <button aria-label="Ask for help" onClick={() => setNavSheet("help")} style={dockBtn(C.forest, "#fff")}>
-              <Icon name="help" size={20} />
-              Help
-            </button>
+            <HelpHoldButton sosEnabled={sf.enabled && sf.holdSos} onTap={() => openHelp(null)} onSos={() => { say.current("", [500]); setSos(true); }} />
           )}
           {state.navButtons.includes("layers") && (
             <button aria-label="Choose what shows on the map" onClick={() => setNavSheet(navSheet === "layers" ? null : "layers")} style={dockBtn(C.blueDeep, "#fff")}>
@@ -376,7 +462,7 @@ export default function NavigateScreen() {
 
       {/* Route summary sheet (Navigate design) */}
       {saving && trip.to && <SaveRouteSheet title={`${trip.from?.name ?? "My location"} → ${trip.to.name}`} onClose={() => setSaving(false)} onSave={doSave} />}
-      {(navSheet === null || navSheet === "search") && !guidance && <RouteSheet onHeight={setSheetH} navigating={navigating} live={live} walkT={walkT} locIssue={locIssue} onDismissIssue={() => setLocIssue(null)} onPreview={preview} onStart={start} onSave={save} onOpenNeeds={() => setNavSheet("needs")} />}
+      {(navSheet === null || navSheet === "search") && !guidance && <RouteSheet safetyOn={sf.enabled} checkInAt={checkIn?.deadline ?? null} onSafe={() => clearCheckIn("Glad you're safe. Check-in closed.")} onHeight={setSheetH} navigating={navigating} live={live} walkT={walkT} locIssue={locIssue} onDismissIssue={() => setLocIssue(null)} onPreview={preview} onStart={start} onSave={save} onOpenNeeds={() => setNavSheet("needs")} />}
       {(navSheet === null || navSheet === "search") && guidance && (
         <GuidanceCard
           g={guidance.g}
@@ -408,7 +494,11 @@ export default function NavigateScreen() {
           data={data}
           at={walker ?? (app.location && inCamden(app.location) ? app.location : null) ?? guidance?.path?.coordinates[0] ?? originPoint}
           followed={Boolean(guidance)}
-          onClose={() => setNavSheet(null)}
+          prefill={helpPrefill}
+          onClose={() => {
+            setHelpPrefill(null);
+            setNavSheet(null);
+          }}
         />
       )}
       {navSheet === "feedback" && finishedInfo && (
@@ -424,6 +514,26 @@ export default function NavigateScreen() {
         />
       )}
 
+      {askOk && checkIn && (
+        <AreYouOk
+          destination={checkIn.destination}
+          onSafe={() => clearCheckIn("Glad you're safe. Check-in closed.")}
+          onHelp={() => {
+            setAskOk(false);
+            update((s) => ({ ...s, safetyCheckIn: null }));
+            openHelp(`I haven't checked in after my walk to ${checkIn.destination}. Please check on me. Last location: ${lastLocLink()}`);
+          }}
+        />
+      )}
+      {sos && (
+        <SosSheet
+          onClose={() => setSos(false)}
+          onAlert={() => {
+            setSos(false);
+            openHelp(`SOS: I need help now. My location: ${lastLocLink()}`);
+          }}
+        />
+      )}
       {longPress && (
         <div style={{ position: "absolute", left: 16, right: 16, bottom: 92, zIndex: 70, background: "#fff", borderRadius: 20, padding: 14, boxShadow: "0 4px 18px rgba(24,48,42,.25)", display: "flex", flexDirection: "column", gap: 10 }}>
           <span style={{ fontSize: 15, fontWeight: 800 }}>{data ? nearestStreet(longPress, data.spatial) : "Selected point"}</span>
@@ -479,6 +589,9 @@ function roundBtn(top: number, bg: string = C.forest): React.CSSProperties {
 type SheetSize = "min" | "mid" | "full";
 
 function RouteSheet({
+  safetyOn,
+  checkInAt,
+  onSafe,
   onHeight,
   navigating,
   live,
@@ -490,6 +603,9 @@ function RouteSheet({
   onSave,
   onOpenNeeds,
 }: {
+  safetyOn: boolean;
+  checkInAt: number | null;
+  onSafe: () => void;
   onHeight: (h: number | null) => void;
   navigating: boolean;
   live: boolean;
@@ -590,19 +706,21 @@ function RouteSheet({
   const leave = planned ? (tripTime.mode === "depart" ? tripTime.at : new Date(tripTime.at.getTime() - durMs)) : now;
   const arrive = planned && tripTime.mode === "arrive" ? tripTime.at : new Date(leave.getTime() + durMs);
   // Next direction: the first manoeuvre ahead of where you are on the route
-  const doneM = (walkT ?? 0) * selected.route.distanceM;
-  let acc = 0;
-  let next = selected.route.steps[0];
-  let toNextM = 0;
-  for (const st of selected.route.steps) {
-    if (acc > doneM + 5 || st === selected.route.steps[0]) {
-      next = st;
-      toNextM = Math.max(0, acc - doneM);
-      if (acc > doneM + 5) break;
-    }
-    acc += st.distanceM;
-  }
-  const nextText = next ? (toNextM > 0 && navigating ? `In ${formatDistance(toNextM)}: ${next.instruction}` : next.instruction) : "Follow the route";
+  const nm = navigating ? nextManeuver(selected.route.steps, selected.route.distanceM, walkT ?? 0) : null;
+  const nextText = nm ? (nm.inM > 5 ? `In ${formatDistance(nm.inM)}: ${nm.instruction}` : nm.instruction) : (selected.route.steps[0]?.instruction ?? "Follow the route");
+  const safetyRow = safetyOn && (
+    <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "none", flexWrap: "wrap" }}>
+      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, height: 28, padding: "0 10px", borderRadius: 14, background: "#FBE6DE", color: C.terracotta, font: `800 12px ${FONT}` }}>
+        <Icon name="police" size={14} color={C.terracotta} />
+        Safety tracking on{checkInAt ? ` · check in by ${formatClock(new Date(checkInAt))}` : ""}
+      </span>
+      {checkInAt && (
+        <button onClick={onSafe} style={{ height: 30, padding: "0 12px", borderRadius: 15, border: 0, background: C.green, color: "#fff", font: `800 12px ${FONT}`, cursor: "pointer" }}>
+          I'm safe
+        </button>
+      )}
+    </div>
+  );
   if (size === "min") {
     return (
       <div ref={measure} style={sheet}>
@@ -622,6 +740,11 @@ function RouteSheet({
             <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{nextText}</span>
           </span>
         </button>
+        {checkInAt && (
+          <button onClick={onSafe} style={{ position: "absolute", right: 16, top: 18, height: 32, padding: "0 12px", borderRadius: 16, border: 0, background: C.green, color: "#fff", font: `800 12px ${FONT}`, cursor: "pointer" }}>
+            I'm safe
+          </button>
+        )}
       </div>
     );
   }
@@ -649,6 +772,7 @@ function RouteSheet({
           [switchChip(fastestV, "Fastest"), switchChip(safestV, "Safest for you")]
         )}
       </div>
+      {safetyRow}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flex: "none" }}>
         <span style={{ fontSize: 32, fontWeight: 800, color: C.green }}>{remaining} min</span>
         <span style={{ fontSize: 15, fontWeight: 700, color: C.muted }}>
@@ -1350,11 +1474,11 @@ function ReportSheet({ data, at: initialAt, onClose, initialText }: { data: Data
 /* Ask for help                                                        */
 /* ------------------------------------------------------------------ */
 
-function HelpSheet({ data, at, onClose, followed = false }: { data: Data; at: LngLat | null; onClose: () => void; followed?: boolean }) {
+function HelpSheet({ data, at, onClose, followed = false, prefill = null }: { data: Data; at: LngLat | null; onClose: () => void; followed?: boolean; prefill?: string | null }) {
   const app = useApp();
   const { state, update, trip, now } = app;
   const street = at ? nearestStreet(at, data.spatial) : "my location";
-  const [msg, setMsg] = useState(followed ? `I feel followed near ${street}. I'm heading to a safe place, please check on me.` : state.helpMessage.replace("{place}", street));
+  const [msg, setMsg] = useState(prefill ? prefill : followed ? `I feel followed near ${street}. I'm heading to a safe place, please check on me.` : state.helpMessage.replace("{place}", street));
   const haven = useMemo(() => (at ? nearestOpenHaven(at, data.datasets, data.spatial, now) : null), [at, data, now]);
 
   const send = async () => {
@@ -1489,10 +1613,73 @@ function LayersSheet({ onClose }: { onClose: () => void }) {
         {t("rLighting", "Lighting reports", "lighting")}
         {t("rOther", "Other reports", "other")}
       </div>
+      <MapKey />
       <span style={{ fontSize: 12, fontWeight: 600, color: C.muted }}>
         Sources: Camden Open Data (street lights), Metropolitan Police (crime), OpenStreetMap contributors (map, paths, steps, stations, bus stops), Camden Safe Havens, and reports from Movana users.
       </span>
     </Sheet>
+  );
+}
+
+/* Map key: every symbol on the map with its meaning (uses the same artwork as the map) */
+function MapKey() {
+  const [open, setOpen] = useState(false);
+  const img = (id: MapIconId) => <img src={svgUri(MAP_ICONS[id])} alt="" width={26} height={26} />;
+  const pin = (k: keyof typeof PIN) => <span aria-hidden dangerouslySetInnerHTML={{ __html: pinHtml(k, undefined, true) }} style={{ display: "inline-flex" }} />;
+  const line = (color: string, w = 6, dash = false) => (
+    <svg width={30} height={14} aria-hidden>
+      <line x1={3} y1={7} x2={27} y2={7} stroke={color} strokeWidth={w} strokeLinecap="round" strokeDasharray={dash ? "2 4" : undefined} />
+    </svg>
+  );
+  const dot = (bg: string, border = "#fff", op = 1) => <span style={{ width: 16, height: 16, borderRadius: 8, background: bg, opacity: op, border: `2px solid ${border}`, display: "inline-block" }} />;
+  const glow = (from: string, to: string) => <span style={{ width: 26, height: 16, borderRadius: 8, background: `radial-gradient(circle, ${to}, ${from})`, display: "inline-block" }} />;
+  const rows: [string, React.ReactNode, string][] = [
+    ["Public transport", img("icon-tube"), "London Underground station"],
+    ["", img("icon-overground"), "London Overground station"],
+    ["", img("icon-rail"), "National Rail station"],
+    ["", img("icon-bus"), "Bus stop (letter shown when zoomed in)"],
+    ["Places", pin("haven"), "Safe Haven, open now"],
+    ["", pin("havenClosed"), "Safe Haven, closed now"],
+    ["", pin("police"), "Police station"],
+    ["Reports from Movana users", pin("lift"), "Lift out of order"],
+    ["", pin("stairs"), "Stairs"],
+    ["", pin("closed"), "Path closed"],
+    ["", pin("accident"), "Accident"],
+    ["", pin("lighting"), "Poor lighting"],
+    ["", pin("crime"), "Crime"],
+    ["", pin("other"), "Other issue"],
+    ["Routes", line(ROUTE_COLORS.pick, 8), "Selected route"],
+    ["", line(ROUTE_COLORS.alt), "Other option"],
+    ["", line(ROUTE_COLORS.notRec), "Not recommended for you"],
+    ["", <svg width={30} height={14} aria-hidden><defs><linearGradient id="gk" gradientUnits="userSpaceOnUse" x1={3} y1={0} x2={27} y2={0}><stop offset="0" stopColor={C.terracotta} /><stop offset=".5" stopColor={C.amber} /><stop offset="1" stopColor={C.green} /></linearGradient></defs><line x1={3} y1={7} x2={27} y2={7} stroke="url(#gk)" strokeWidth={8} strokeLinecap="round" /></svg>, "I feel followed: walk forward to the safe place (green end)"],
+    ["Data layers", glow("rgba(242,184,75,.4)", "rgba(255,236,170,1)"), "Street lights: brighter glow = better lit (map is dimmed)"],
+    ["", glow("rgba(196,87,58,.2)", "rgba(196,87,58,.8)"), "Crime hotspot: stronger red = more recorded crime"],
+    ["", dot(C.purple, "#fff", 0.7), "Phone-snatch hotspot (bigger = more)"],
+    ["", dot("#A6791F", "#A6791F", 0.45), "Loud road (70 dB or more)"],
+    ["", dot(C.blue, "#fff", 0.7), "Bike theft (bigger = more)"],
+    ["", dot(C.amber, C.ink), "Mapped steps"],
+    ["", line("#C9B58A", 4, true), "Steps on the base map (zoomed in)"],
+  ];
+  return (
+    <div style={{ borderTop: `1px solid ${C.line}`, paddingTop: 6 }}>
+      <button aria-expanded={open} onClick={() => setOpen((o) => !o)} style={{ width: "100%", height: 44, border: 0, background: "none", display: "flex", alignItems: "center", justifyContent: "space-between", padding: 0, cursor: "pointer", font: `800 15px ${FONT}`, color: C.forest }}>
+        Map key · what each symbol means
+        <span style={{ color: C.blueDeep, fontSize: 14 }}>{open ? "Hide" : "Show"}</span>
+      </button>
+      {open && (
+        <div role="list" style={{ display: "flex", flexDirection: "column", gap: 6, paddingBottom: 8 }}>
+          {rows.map(([group, sym, label], i) => (
+            <div key={i} role="listitem">
+              {group && <div style={{ ...sectionTitle, fontSize: 12, marginTop: i ? 8 : 0, marginBottom: 4 }}>{group}</div>}
+              <div style={{ display: "flex", alignItems: "center", gap: 12, minHeight: 30 }}>
+                <span style={{ width: 34, display: "inline-flex", justifyContent: "center", flex: "none" }}>{sym}</span>
+                <span style={{ fontSize: 14, fontWeight: 600, color: C.ink }}>{label}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1678,5 +1865,112 @@ export function SaveRouteSheet({ title, onClose, onSave, action = "Save route" }
         {action}
       </button>
     </Sheet>
+  );
+}
+
+/* Help quick action: tap opens Ask for help; with safety tracking, holding it for 3 s opens SOS */
+function HelpHoldButton({ sosEnabled, onTap, onSos }: { sosEnabled: boolean; onTap: () => void; onSos: () => void }) {
+  const [p, setP] = useState(0);
+  const t0 = useRef<number | null>(null);
+  const raf = useRef<number>();
+  const fired = useRef(false);
+  const cancel = () => {
+    if (raf.current) cancelAnimationFrame(raf.current);
+    t0.current = null;
+    setP(0);
+  };
+  const down = () => {
+    if (!sosEnabled) return;
+    fired.current = false;
+    t0.current = performance.now();
+    if ("vibrate" in navigator) navigator.vibrate(40);
+    const step = (t: number) => {
+      if (t0.current === null) return;
+      const k = Math.min(1, (t - t0.current) / 3000);
+      setP(k);
+      if (k >= 1) {
+        fired.current = true;
+        cancel();
+        onSos();
+      } else raf.current = requestAnimationFrame(step);
+    };
+    raf.current = requestAnimationFrame(step);
+  };
+  return (
+    <button
+      aria-label={sosEnabled ? "Ask for help. Hold for 3 seconds for SOS" : "Ask for help"}
+      onPointerDown={down}
+      onPointerUp={cancel}
+      onPointerLeave={cancel}
+      onContextMenu={(e) => e.preventDefault()}
+      onClick={() => {
+        if (fired.current) {
+          fired.current = false;
+          return;
+        }
+        onTap();
+      }}
+      style={{ ...dockBtn(C.forest, "#fff"), position: "relative", touchAction: "none", userSelect: "none" }}
+    >
+      {p > 0 && (
+        <svg viewBox="0 0 58 58" width="58" height="58" style={{ position: "absolute", inset: 0 }} aria-hidden="true">
+          <circle cx="29" cy="29" r="26" fill="none" stroke={C.terracotta} strokeWidth="5" strokeDasharray={163.4} strokeDashoffset={163.4 * (1 - p)} transform="rotate(-90 29 29)" strokeLinecap="round" />
+        </svg>
+      )}
+      <Icon name="help" size={20} />
+      {p > 0 ? "SOS…" : "Help"}
+    </button>
+  );
+}
+
+/* Check-in time passed: ask before preparing an alert */
+function AreYouOk({ destination, onSafe, onHelp }: { destination: string; onSafe: () => void; onHelp: () => void }) {
+  const [left, setLeft] = useState(60);
+  const help = useRef(onHelp);
+  help.current = onHelp;
+  useEffect(() => {
+    if ("vibrate" in navigator) navigator.vibrate([400, 200, 400]);
+    const t = window.setInterval(() => setLeft((x) => x - 1), 1000);
+    return () => window.clearInterval(t);
+  }, []);
+  useEffect(() => {
+    if (left <= 0) help.current();
+  }, [left]);
+  return (
+    <div role="alertdialog" aria-label="Are you OK?" style={{ position: "absolute", inset: 0, zIndex: 90, background: "rgba(24,48,42,.7)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+      <div style={{ background: "#fff", borderRadius: 24, padding: 22, display: "flex", flexDirection: "column", gap: 14, width: "100%", maxWidth: 340, textAlign: "center" }}>
+        <span style={{ fontSize: 26, fontWeight: 800, color: C.forest }}>Are you OK?</span>
+        <span style={{ fontSize: 14, fontWeight: 600, color: C.muted }}>
+          You haven't checked in after your walk to {destination}. If you don't answer, Movana will prepare an alert to your help contacts in <b style={{ color: C.terracotta }}>{Math.max(0, left)} s</b>.
+        </span>
+        <button onClick={onSafe} style={primaryBtn(C.green, 56)}>
+          I'm safe
+        </button>
+        <button onClick={onHelp} style={{ ...primaryBtn(C.terracotta, 52) }}>
+          Get help now
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* Hold-to-SOS: call 999 or alert contacts */
+function SosSheet({ onClose, onAlert }: { onClose: () => void; onAlert: () => void }) {
+  return (
+    <div role="alertdialog" aria-label="SOS" style={{ position: "absolute", inset: 0, zIndex: 90, background: "rgba(24,48,42,.75)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+      <div style={{ background: "#fff", borderRadius: 24, padding: 22, display: "flex", flexDirection: "column", gap: 12, width: "100%", maxWidth: 340, textAlign: "center" }}>
+        <span style={{ fontSize: 28, fontWeight: 800, color: C.terracotta }}>SOS</span>
+        <a href="tel:999" style={{ ...primaryBtn(C.terracotta, 60), display: "flex", alignItems: "center", justifyContent: "center", textDecoration: "none", fontSize: 20 }}>
+          Call 999
+        </a>
+        <button onClick={onAlert} style={primaryBtn(C.forest, 52)}>
+          Alert my contacts
+        </button>
+        <span style={{ fontSize: 12, fontWeight: 600, color: C.muted }}>Opens your phone's dialer or messages app. Movana can't call or text by itself.</span>
+        <button onClick={onClose} style={{ ...outlineBtn(44) }}>
+          Cancel
+        </button>
+      </div>
+    </div>
   );
 }

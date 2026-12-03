@@ -180,3 +180,49 @@ export function progressAlongLine(coords: LngLat[], p: LngLat): { t: number; alo
   }
   return { t: total > 0 ? best.alongM / total : 0, alongM: best.alongM, offM: best.offM, totalM: total };
 }
+
+/**
+ * Sunrise and sunset for a date and place (NOAA solar position approximation, accurate to a few minutes).
+ * Returns null times during polar day/night.
+ */
+export function sunTimes(date: Date, lat: number, lon: number): { sunrise: Date | null; sunset: Date | null } {
+  const rad = Math.PI / 180;
+  const day = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
+  const n = Math.floor((day - Date.UTC(2000, 0, 1, 12)) / 86400_000) + 1; // days since J2000 (noon)
+  const jStar = n - lon / 360;
+  const M = (357.5291 + 0.98560028 * jStar) % 360;
+  const Cc = 1.9148 * Math.sin(M * rad) + 0.02 * Math.sin(2 * M * rad) + 0.0003 * Math.sin(3 * M * rad);
+  const lambda = (M + Cc + 180 + 102.9372) % 360;
+  const jTransit = 2451545 + jStar + 0.0053 * Math.sin(M * rad) - 0.0069 * Math.sin(2 * lambda * rad);
+  const decl = Math.asin(Math.sin(lambda * rad) * Math.sin(23.44 * rad));
+  const cosH = (Math.sin(-0.833 * rad) - Math.sin(lat * rad) * Math.sin(decl)) / (Math.cos(lat * rad) * Math.cos(decl));
+  if (cosH > 1 || cosH < -1) return { sunrise: null, sunset: null };
+  const H = Math.acos(cosH) / rad;
+  const toDate = (j: number) => new Date((j - 2440587.5) * 86400_000);
+  return { sunrise: toDate(jTransit - H / 360), sunset: toDate(jTransit + H / 360) };
+}
+
+/** True when it's dark (before sunrise or after sunset) at that place. */
+export function isDark(date: Date, lat: number, lon: number): boolean {
+  const { sunrise, sunset } = sunTimes(date, lat, lon);
+  if (!sunrise || !sunset) return false;
+  return date < sunrise || date > sunset;
+}
+
+/** The next turn ahead of progress t (0..1) along a route, and the distance to it. */
+export function nextManeuver(
+  steps: { distanceM: number; instruction: string }[],
+  totalM: number,
+  t: number,
+): { instruction: string; inM: number; index: number } | null {
+  if (!steps.length) return null;
+  const done = Math.max(0, Math.min(1, t)) * totalM;
+  let acc = 0;
+  for (let i = 0; i < steps.length; i++) {
+    // a step's manoeuvre happens where it starts; the first step is "head along"
+    if (i > 0 && acc > done + 5) return { instruction: steps[i]!.instruction, inM: acc - done, index: i };
+    acc += steps[i]!.distanceM;
+  }
+  const last = steps[steps.length - 1]!;
+  return { instruction: last.instruction, inM: Math.max(0, totalM - done), index: steps.length - 1 };
+}

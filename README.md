@@ -43,6 +43,28 @@ Label fonts (Open Sans Semibold glyph ranges, from demotiles.maplibre.org) go in
 
     node scripts/pack-basemap.mjs
 
+## Emergency safety tracking (opt-in)
+
+Off by default; switch it on in **Profile → Emergency safety tracking**. When on, Navigate adds:
+
+- **Let me know I got home**: on Start, a check-in deadline (ETA + 5–20 min). If you haven't arrived or tapped
+  *I'm safe* by then, an *Are you OK?* card appears; after 60 s without an answer it opens the alert to your help contacts.
+- **Voice and vibration directions** (browser speech synthesis, en-GB; mute button on the map).
+- **Night map**: darker map with lit streets shown, after sunset (or always / never).
+- **Hold-to-SOS**: hold the Help button for 3 s → Call 999 / Alert my contacts.
+
+Limits without a backend: a web page cannot send texts by itself, so alerts open your phone's messages app with
+the message and contacts filled in, and you press send. *Call 999* opens the phone dialer.
+
+## Station and bus-stop symbols: permission needed
+
+The map and the Layers sheet's **Map key** use the London Underground and Overground roundels, a red
+bus-stop roundel, and the National Rail double-arrow (`src/mapIcons.ts`). These are registered trademarks of
+**Transport for London** and the **Rail Delivery Group**. They are fine for a private prototype, but you need
+their permission (TfL's design and licensing team; the Rail Delivery Group for the double-arrow) before
+publishing the app publicly. Otherwise, swap the SVGs in `src/mapIcons.ts` for generic symbols; the map and
+the key both read from that one file.
+
 ## Online services (optional)
 - Place search: OpenStreetMap Nominatim (limited to Camden), alongside the built-in Camden search.
 

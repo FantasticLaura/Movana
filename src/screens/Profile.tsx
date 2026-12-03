@@ -3,10 +3,10 @@ import { useApp } from "@/App";
 import InsightsSheet, { GardenCard, WeekCard } from "@/screens/Insights";
 import { NAV_BUTTONS, type Contact, type Profile } from "@/store";
 import type { TravelMode } from "@/types/community";
-import { C, FONT, Sheet, inputStyle, outlineBtn, primaryBtn } from "@/ui";
+import { C, FONT, Sheet, chip, inputStyle, outlineBtn, primaryBtn } from "@/ui";
 
 const shadow = "0 2px 10px rgba(24,48,42,.1)";
-type SheetId = null | "edit" | "needs" | "stats" | "contacts" | "support" | "buttons";
+type SheetId = null | "edit" | "needs" | "stats" | "contacts" | "support" | "buttons" | "safety";
 
 function readImage(f: File, max: number, cb: (url: string) => void) {
   const img = new Image();
@@ -261,6 +261,14 @@ export default function ProfileScreen() {
               () => setSheet("needs"),
             )}
             {row(
+              "#FBE6DE",
+              C.terracotta,
+              '<path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="M9 12l2 2 4-4"/>',
+              "Emergency safety tracking",
+              state.safety.enabled ? "On · check-ins, voice directions, night map, hold-to-SOS" : "Off",
+              () => setSheet("safety"),
+            )}
+            {row(
               C.paleBlue,
               C.blueDeep,
               '<rect x="3" y="14" width="5" height="6" rx="2.5"/><rect x="9.5" y="14" width="5" height="6" rx="2.5"/><rect x="16" y="14" width="5" height="6" rx="2.5"/><path d="M4 4h16v6H4z"/>',
@@ -288,6 +296,7 @@ export default function ProfileScreen() {
       {sheet === "contacts" && <ContactsSheet onClose={() => setSheet(null)} />}
       {sheet === "support" && <SupportSheet onClose={() => setSheet(null)} />}
       {sheet === "buttons" && <NavButtonsSheet onClose={() => setSheet(null)} />}
+      {sheet === "safety" && <SafetySheet onClose={() => setSheet(null)} onContacts={() => setSheet("contacts")} />}
     </>
   );
 }
@@ -445,6 +454,76 @@ function NavButtonsSheet({ onClose }: { onClose: () => void }) {
           </label>
         );
       })}
+    </Sheet>
+  );
+}
+
+/* Emergency safety tracking: everything here is opt-in and off by default */
+function SafetySheet({ onClose, onContacts }: { onClose: () => void; onContacts: () => void }) {
+  const { state, update } = useApp();
+  const sf = state.safety;
+  const set = (patch: Partial<typeof sf>) => update((s) => ({ ...s, safety: { ...s.safety, ...patch } }));
+  const withPhone = state.contacts.filter((c) => c.selected && c.phone.trim()).length;
+  const toggle = (k: "checkIn" | "voice" | "vibrate" | "holdSos", title: string, sub: string) => (
+    <label key={k} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, background: C.paleGreen, borderRadius: 16, padding: "12px 14px", cursor: "pointer", flex: "none", opacity: sf.enabled ? 1 : 0.5 }}>
+      <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+        <span style={{ fontSize: 15, fontWeight: 800, color: C.ink }}>{title}</span>
+        <span style={{ fontSize: 12, fontWeight: 600, color: C.muted }}>{sub}</span>
+      </span>
+      <input type="checkbox" disabled={!sf.enabled} checked={sf[k]} onChange={(e) => set({ [k]: e.target.checked })} style={{ width: 22, height: 22, accentColor: C.green, flex: "none" }} />
+    </label>
+  );
+  return (
+    <Sheet top={60} label="Emergency safety tracking" onClose={onClose}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <span style={{ fontSize: 22, fontWeight: 800, color: C.forest }}>Emergency safety tracking</span>
+        <button onClick={onClose} style={{ height: 44, border: 0, background: "none", color: C.blueDeep, font: `800 15px ${FONT}`, cursor: "pointer" }}>
+          Done
+        </button>
+      </div>
+      <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, background: sf.enabled ? C.green : C.land, color: sf.enabled ? "#fff" : C.ink, borderRadius: 18, padding: "14px 16px", cursor: "pointer", flex: "none" }}>
+        <span style={{ fontSize: 16, fontWeight: 800 }}>{sf.enabled ? "Safety tracking is on" : "Turn on safety tracking"}</span>
+        <input type="checkbox" checked={sf.enabled} onChange={(e) => set({ enabled: e.target.checked })} aria-label="Emergency safety tracking" style={{ width: 24, height: 24, accentColor: "#fff", flex: "none" }} />
+      </label>
+      <span style={{ fontSize: 13, fontWeight: 600, color: C.muted }}>
+        Uses your live location only while a trip is running, and keeps everything on this device. Alerts open your messages app with the text ready, and you press send. Movana can't send texts by itself. In an emergency, call 999.
+      </span>
+      {sf.enabled && withPhone === 0 && (
+        <button onClick={onContacts} style={{ textAlign: "left", border: 0, background: "#FBE6DE", borderRadius: 14, padding: "10px 12px", font: `700 13px ${FONT}`, color: C.ink, cursor: "pointer", flex: "none" }}>
+          None of your selected help contacts has a phone number yet. <span style={{ color: C.terracotta, fontWeight: 800 }}>Add one ›</span>
+        </button>
+      )}
+      {toggle("checkIn", "Let me know I got home", "If you haven't arrived or tapped I'm safe by your arrival time + a buffer, Movana asks if you're OK, then prepares an alert to your contacts")}
+      {sf.checkIn && sf.enabled && (
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flex: "none", flexWrap: "wrap" }}>
+          <span style={{ fontSize: 13, fontWeight: 800, color: C.muted, marginRight: 4 }}>Buffer</span>
+          {[5, 10, 15, 20].map((m) => (
+            <button key={m} aria-pressed={sf.bufferMin === m} onClick={() => set({ bufferMin: m })} style={{ ...chip(sf.bufferMin === m, "green"), height: 34, fontSize: 13, boxShadow: "none", padding: "0 12px" }}>
+              +{m} min
+            </button>
+          ))}
+        </div>
+      )}
+      {toggle("voice", "Spoken directions", "Reads out the next turn and rerouting while you walk")}
+      {toggle("vibrate", "Vibrate at turns", "Short buzz before each turn, long buzz if you leave the route")}
+      <div style={{ display: "flex", flexDirection: "column", gap: 8, background: C.paleGreen, borderRadius: 16, padding: "12px 14px", flex: "none", opacity: sf.enabled ? 1 : 0.5 }}>
+        <span style={{ fontSize: 15, fontWeight: 800, color: C.ink }}>Night map</span>
+        <span style={{ fontSize: 12, fontWeight: 600, color: C.muted }}>Darker map with lit streets highlighted</span>
+        <div style={{ display: "flex", gap: 6 }}>
+          {(
+            [
+              ["auto", "After sunset"],
+              ["on", "Always"],
+              ["off", "Never"],
+            ] as const
+          ).map(([v, l]) => (
+            <button key={v} disabled={!sf.enabled} aria-pressed={sf.nightMap === v} onClick={() => set({ nightMap: v })} style={{ ...chip(sf.nightMap === v, "green"), height: 34, fontSize: 13, boxShadow: "none", padding: "0 12px" }}>
+              {l}
+            </button>
+          ))}
+        </div>
+      </div>
+      {toggle("holdSos", "Hold Help for SOS", "Hold the Help button for 3 seconds to call 999 or alert your contacts (keep Help in Navigation buttons)")}
     </Sheet>
   );
 }

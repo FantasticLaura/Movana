@@ -105,6 +105,22 @@ export const NAV_BUTTONS: { id: NavButton; label: string; detail: string }[] = [
   { id: "share", label: "Share live location", detail: "Share where you are with your contacts" },
 ];
 
+/** Emergency safety tracking: opt-in, off by default (Profile › Emergency safety tracking) */
+export interface SafetySettings {
+  enabled: boolean;
+  checkIn: boolean;
+  bufferMin: number;
+  voice: boolean;
+  vibrate: boolean;
+  nightMap: "auto" | "on" | "off";
+  holdSos: boolean;
+}
+
+export interface SafetyCheckIn {
+  deadline: number;
+  destination: string;
+}
+
 export interface AppState {
   version: 1;
   needs: Need[];
@@ -124,6 +140,8 @@ export interface AppState {
   layers: Layers;
   sharingLive: boolean;
   navButtons: NavButton[];
+  safety: SafetySettings;
+  safetyCheckIn: SafetyCheckIn | null;
 }
 
 /** Demo defaults taken from the Movana design canvas. Everything is editable in the app. */
@@ -179,6 +197,8 @@ export const DEFAULT_STATE: AppState = {
   },
   sharingLive: false,
   navButtons: ["report", "help", "layers", "followed", "share"],
+  safety: { enabled: false, checkIn: true, bufferMin: 10, voice: true, vibrate: true, nightMap: "auto", holdSos: true },
+  safetyCheckIn: null,
 };
 
 const KEY = "movana-state-v1";
@@ -194,6 +214,7 @@ function load(): AppState {
       scoring: { ...DEFAULT_STATE.scoring, ...parsed.scoring, weights: { ...DEFAULT_STATE.scoring.weights, ...parsed.scoring?.weights } },
       layers: { ...DEFAULT_STATE.layers, ...parsed.layers },
       profile: { ...DEFAULT_STATE.profile, ...parsed.profile },
+      safety: { ...DEFAULT_STATE.safety, ...parsed.safety },
     };
   } catch {
     return DEFAULT_STATE;
