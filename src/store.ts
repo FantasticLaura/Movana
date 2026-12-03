@@ -95,6 +95,16 @@ export interface Layers {
   rOther: boolean;
 }
 
+/** Quick-action buttons that can be shown on the Navigate screen (chosen in Profile) */
+export type NavButton = "report" | "help" | "layers" | "followed" | "share";
+export const NAV_BUTTONS: { id: NavButton; label: string; detail: string }[] = [
+  { id: "report", label: "Report", detail: "Report an issue on the map" },
+  { id: "help", label: "Help", detail: "Ask your contacts for help" },
+  { id: "layers", label: "Layers", detail: "Choose what shows on the map" },
+  { id: "followed", label: "I feel followed", detail: "Forward-only route to a safe place" },
+  { id: "share", label: "Share live location", detail: "Share where you are with your contacts" },
+];
+
 export interface AppState {
   version: 1;
   needs: Need[];
@@ -113,6 +123,7 @@ export interface AppState {
   messages: ChatMessage[];
   layers: Layers;
   sharingLive: boolean;
+  navButtons: NavButton[];
 }
 
 /** Demo defaults taken from the Movana design canvas. Everything is editable in the app. */
@@ -167,6 +178,7 @@ export const DEFAULT_STATE: AppState = {
     rOther: true,
   },
   sharingLive: false,
+  navButtons: ["report", "help", "layers", "followed", "share"],
 };
 
 const KEY = "movana-state-v1";

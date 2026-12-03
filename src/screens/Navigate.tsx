@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useApp, type Data, type TripTime } from "@/App";
 import MapView, { type MapPin, type MapRoute } from "@/MapView";
 import { pointAlongLine, distM, bearingDeg, progressAlongLine } from "@/lib/geo";
@@ -68,6 +68,7 @@ export default function NavigateScreen() {
   const [finishedInfo, setFinishedInfo] = useState<ScoredVariant | null>(null);
   const [longPress, setLongPress] = useState<LngLat | null>(null);
   const [reportAt, setReportAt] = useState<LngLat | null>(null);
+  const [sheetH, setSheetH] = useState<number | null>(null);
   const [reportDraft, setReportDraft] = useState("");
   const [guidance, setGuidance] = useState<{ g: ActiveGuidance; path: RouteVariant | null } | null>(null);
   const anim = useRef<number>();
@@ -329,36 +330,53 @@ export default function NavigateScreen() {
         )}
       </div>
 
-      {showMain && (
-        <>
-          <button onClick={() => setNavSheet("report")} style={{ position: "absolute", right: 16, top: 236, height: 48, padding: "0 18px", border: 0, borderRadius: 24, background: C.terracotta, color: "#fff", font: `800 15px ${FONT}`, boxShadow: "0 2px 10px rgba(24,48,42,.2)", zIndex: 20, cursor: "pointer" }}>
-            + Report
-          </button>
-          <button aria-label="Ask for help" onClick={() => setNavSheet("help")} style={roundBtn(296)}>
-            <Icon name="help" size={22} />
-            Help
-          </button>
-          <button aria-label="Choose what shows on the map" onClick={() => setNavSheet(navSheet === "layers" ? null : "layers")} style={roundBtn(366, C.blueDeep)}>
-            <Icon name="layers" size={22} />
-            Layers
-          </button>
-          <button onClick={feelFollowed} style={{ position: "absolute", left: 16, top: 352, height: 44, padding: "0 16px", border: `2px solid ${C.terracotta}`, borderRadius: 22, background: "#fff", color: C.terracotta, font: `800 13px ${FONT}`, display: "flex", alignItems: "center", gap: 8, boxShadow: "0 2px 10px rgba(24,48,42,.2)", zIndex: 20, cursor: "pointer" }}>
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M8.2 2.5h7.6l5.7 5.7v7.6l-5.7 5.7H8.2l-5.7-5.7V8.2z" />
-              <path d="M12 7.5v5.5M12 16.5v.2" />
-            </svg>
-            I feel followed
-          </button>
-          <button onClick={shareLive} aria-pressed={state.sharingLive} style={{ position: "absolute", left: 16, top: 406, height: 44, padding: "0 16px", border: 0, borderRadius: 22, background: "#fff", color: C.blueDeep, font: `800 13px ${FONT}`, display: "flex", alignItems: "center", gap: 8, boxShadow: "0 2px 10px rgba(24,48,42,.2)", zIndex: 20, cursor: "pointer" }}>
-            <span style={{ width: 10, height: 10, borderRadius: 5, background: state.sharingLive ? C.green : "#9DB0A6" }} />
-            {state.sharingLive ? `Sharing live${sharingContacts ? ` · ${sharingContacts} contact${sharingContacts === 1 ? "" : "s"}` : ""}` : "Share live location"}
-          </button>
-        </>
+      {/* Quick actions: one row that always sits just above the route sheet (choose them in Profile) */}
+      {showMain && !guidance && sheetH !== null && state.navButtons.length > 0 && (
+        <div style={{ position: "absolute", right: 12, left: 12, bottom: 76 + sheetH + 10, display: "flex", justifyContent: "flex-end", gap: 8, zIndex: 26, pointerEvents: "none", transition: "bottom .25s ease" }}>
+          {state.navButtons.includes("followed") && (
+            <button aria-label="I feel followed" onClick={feelFollowed} style={{ ...dockBtn("#fff", C.terracotta), border: `2px solid ${C.terracotta}` }}>
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M8.2 2.5h7.6l5.7 5.7v7.6l-5.7 5.7H8.2l-5.7-5.7V8.2z" />
+                <path d="M12 7.5v5.5M12 16.5v.2" />
+              </svg>
+              Followed
+            </button>
+          )}
+          {state.navButtons.includes("share") && (
+            <button
+              aria-label={state.sharingLive ? `Sharing live location${sharingContacts ? ` with ${sharingContacts} contacts` : ""}. Tap to stop` : "Share live location"}
+              aria-pressed={state.sharingLive}
+              onClick={shareLive}
+              style={dockBtn(state.sharingLive ? C.green : "#fff", state.sharingLive ? "#fff" : C.blueDeep)}
+            >
+              <span style={{ width: 12, height: 12, borderRadius: 6, background: state.sharingLive ? "#fff" : "#9DB0A6" }} />
+              {state.sharingLive ? "Sharing" : "Share"}
+            </button>
+          )}
+          {state.navButtons.includes("report") && (
+            <button aria-label="Report an issue" onClick={() => setNavSheet("report")} style={dockBtn(C.terracotta, "#fff")}>
+              <span style={{ fontSize: 22, lineHeight: 1 }}>+</span>
+              Report
+            </button>
+          )}
+          {state.navButtons.includes("help") && (
+            <button aria-label="Ask for help" onClick={() => setNavSheet("help")} style={dockBtn(C.forest, "#fff")}>
+              <Icon name="help" size={20} />
+              Help
+            </button>
+          )}
+          {state.navButtons.includes("layers") && (
+            <button aria-label="Choose what shows on the map" onClick={() => setNavSheet(navSheet === "layers" ? null : "layers")} style={dockBtn(C.blueDeep, "#fff")}>
+              <Icon name="layers" size={20} />
+              Layers
+            </button>
+          )}
+        </div>
       )}
 
       {/* Route summary sheet (Navigate design) */}
       {saving && trip.to && <SaveRouteSheet title={`${trip.from?.name ?? "My location"} → ${trip.to.name}`} onClose={() => setSaving(false)} onSave={doSave} />}
-      {(navSheet === null || navSheet === "search") && !guidance && <RouteSheet navigating={navigating} live={live} walkT={walkT} locIssue={locIssue} onDismissIssue={() => setLocIssue(null)} onPreview={preview} onStart={start} onSave={save} onOpenNeeds={() => setNavSheet("needs")} />}
+      {(navSheet === null || navSheet === "search") && !guidance && <RouteSheet onHeight={setSheetH} navigating={navigating} live={live} walkT={walkT} locIssue={locIssue} onDismissIssue={() => setLocIssue(null)} onPreview={preview} onStart={start} onSave={save} onOpenNeeds={() => setNavSheet("needs")} />}
       {(navSheet === null || navSheet === "search") && guidance && (
         <GuidanceCard
           g={guidance.g}
@@ -448,6 +466,10 @@ export default function NavigateScreen() {
   );
 }
 
+function dockBtn(bg: string, fg: string): React.CSSProperties {
+  return { pointerEvents: "auto", width: 58, height: 58, borderRadius: 29, border: 0, background: bg, color: fg, font: `800 10.5px ${FONT}`, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 2, boxShadow: "0 2px 10px rgba(24,48,42,.3)", cursor: "pointer", flex: "none", padding: 0 };
+}
+
 function roundBtn(top: number, bg: string = C.forest): React.CSSProperties {
   return { position: "absolute", right: 16, top, width: 60, height: 60, borderRadius: 30, border: 0, background: bg, color: "#fff", font: `800 12px ${FONT}`, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 2, boxShadow: "0 2px 10px rgba(24,48,42,.3)", zIndex: 20, cursor: "pointer" };
 }
@@ -457,6 +479,7 @@ function roundBtn(top: number, bg: string = C.forest): React.CSSProperties {
 type SheetSize = "min" | "mid" | "full";
 
 function RouteSheet({
+  onHeight,
   navigating,
   live,
   walkT,
@@ -467,6 +490,7 @@ function RouteSheet({
   onSave,
   onOpenNeeds,
 }: {
+  onHeight: (h: number | null) => void;
   navigating: boolean;
   live: boolean;
   walkT: number | null;
@@ -480,6 +504,26 @@ function RouteSheet({
   const { trip, selected, choice, state, flags, prefs, now, selectVariant, tripTime } = useApp();
   const [size, setSize] = useState<SheetSize>("mid");
   const expanded = size === "full";
+  // Report the sheet's height so the quick-action row sits just above it (hidden when fully expanded)
+  const ro = useRef<ResizeObserver | null>(null);
+  const measure = useCallback(
+    (el: HTMLDivElement | null) => {
+      ro.current?.disconnect();
+      if (!el) return;
+      const report = () => onHeight(size === "full" ? null : el.offsetHeight);
+      ro.current = new ResizeObserver(report);
+      ro.current.observe(el);
+      report();
+    },
+    [size, onHeight],
+  );
+  useEffect(
+    () => () => {
+      ro.current?.disconnect();
+      onHeight(null);
+    },
+    [onHeight],
+  );
   const setExpanded = (v: boolean | ((x: boolean) => boolean)) => setSize((cur) => ((typeof v === "function" ? v(cur === "full") : v) ? "full" : "mid"));
   const drag = useRef<{ y: number; moved: boolean } | null>(null);
   const notes = useMemo(() => (choice && selected ? routeNotes(choice.all, selected) : []), [choice, selected]);
@@ -529,7 +573,7 @@ function RouteSheet({
   );
   if (trip.status === "loading" || trip.status === "idle" || trip.status === "error" || !selected || !choice) {
     return (
-      <div style={{ ...sheet, top: undefined, height: "min(312px, calc(100% - 200px))" }}>
+      <div ref={measure} style={{ ...sheet, top: undefined, height: "min(312px, calc(100% - 200px))" }}>
         <div style={{ alignSelf: "center", width: 44, height: 5, borderRadius: 3, background: C.chipLine }} />
         <span style={{ fontSize: 20, fontWeight: 800, color: trip.status === "error" ? C.terracotta : C.green }}>
           {trip.status === "loading" ? "Finding your route…" : trip.status === "error" ? "No route yet" : "Where to?"}
@@ -561,7 +605,7 @@ function RouteSheet({
   const nextText = next ? (toNextM > 0 && navigating ? `In ${formatDistance(toNextM)}: ${next.instruction}` : next.instruction) : "Follow the route";
   if (size === "min") {
     return (
-      <div style={sheet}>
+      <div ref={measure} style={sheet}>
         {handle}
         <button onClick={() => setSize("mid")} aria-label="Show route details" style={{ border: 0, background: "none", padding: 0, textAlign: "left", cursor: "pointer", display: "flex", flexDirection: "column", gap: 4, font: `800 14px ${FONT}` }}>
           <span style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
@@ -596,7 +640,7 @@ function RouteSheet({
     </button>
   );
   return (
-    <div style={sheet}>
+    <div ref={measure} style={sheet}>
       {handle}
       <div style={{ display: "flex", gap: 8, flex: "none" }}>
         {both ? (

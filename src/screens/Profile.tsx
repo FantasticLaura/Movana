@@ -1,12 +1,12 @@
 import { useRef, useState } from "react";
 import { useApp } from "@/App";
 import InsightsSheet, { GardenCard, WeekCard } from "@/screens/Insights";
-import type { Contact, Profile } from "@/store";
+import { NAV_BUTTONS, type Contact, type Profile } from "@/store";
 import type { TravelMode } from "@/types/community";
 import { C, FONT, Sheet, inputStyle, outlineBtn, primaryBtn } from "@/ui";
 
 const shadow = "0 2px 10px rgba(24,48,42,.1)";
-type SheetId = null | "edit" | "needs" | "stats" | "contacts" | "support";
+type SheetId = null | "edit" | "needs" | "stats" | "contacts" | "support" | "buttons";
 
 function readImage(f: File, max: number, cb: (url: string) => void) {
   const img = new Image();
@@ -260,6 +260,14 @@ export default function ProfileScreen() {
               needLabels.join(", ") || "None selected",
               () => setSheet("needs"),
             )}
+            {row(
+              C.paleBlue,
+              C.blueDeep,
+              '<rect x="3" y="14" width="5" height="6" rx="2.5"/><rect x="9.5" y="14" width="5" height="6" rx="2.5"/><rect x="16" y="14" width="5" height="6" rx="2.5"/><path d="M4 4h16v6H4z"/>',
+              "Navigation buttons",
+              `${state.navButtons.length} of ${NAV_BUTTONS.length} shown on the map`,
+              () => setSheet("buttons"),
+            )}
             {row("#FBE6DE", C.terracotta, '<circle cx="9" cy="8" r="3"/><path d="M3 20c0-3 3-5 6-5s6 2 6 5"/><path d="M17 8h4M19 6v4"/>', "Help contacts", "Who gets alerted for help", () =>
               setSheet("contacts"),
             )}
@@ -279,6 +287,7 @@ export default function ProfileScreen() {
       {(sheet === "needs" || sheet === "stats") && <InsightsSheet initialTab={sheet === "needs" ? "prefs" : "stats"} onClose={() => setSheet(null)} />}
       {sheet === "contacts" && <ContactsSheet onClose={() => setSheet(null)} />}
       {sheet === "support" && <SupportSheet onClose={() => setSheet(null)} />}
+      {sheet === "buttons" && <NavButtonsSheet onClose={() => setSheet(null)} />}
     </>
   );
 }
@@ -403,6 +412,39 @@ function SupportSheet({ onClose }: { onClose: () => void }) {
       >
         Reset demo data
       </button>
+    </Sheet>
+  );
+}
+
+/* Choose which quick-action buttons appear above the route sheet on Navigate */
+function NavButtonsSheet({ onClose }: { onClose: () => void }) {
+  const { state, update } = useApp();
+  return (
+    <Sheet top={200} label="Navigation buttons" onClose={onClose}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <span style={{ fontSize: 24, fontWeight: 800, color: C.forest }}>Navigation buttons</span>
+        <button onClick={onClose} style={{ height: 44, border: 0, background: "none", color: C.blueDeep, font: `800 15px ${FONT}`, cursor: "pointer" }}>
+          Done
+        </button>
+      </div>
+      <span style={{ fontSize: 14, fontWeight: 600, color: C.muted }}>Choose the buttons shown just above the route card on the map. Report is also always on the bottom bar.</span>
+      {NAV_BUTTONS.map((b) => {
+        const on = state.navButtons.includes(b.id);
+        return (
+          <label key={b.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, background: C.paleGreen, borderRadius: 16, padding: "12px 14px", cursor: "pointer", flex: "none" }}>
+            <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              <span style={{ fontSize: 15, fontWeight: 800, color: C.ink }}>{b.label}</span>
+              <span style={{ fontSize: 12, fontWeight: 600, color: C.muted }}>{b.detail}</span>
+            </span>
+            <input
+              type="checkbox"
+              checked={on}
+              onChange={() => update((s) => ({ ...s, navButtons: on ? s.navButtons.filter((x) => x !== b.id) : NAV_BUTTONS.map((x) => x.id).filter((id) => id === b.id || s.navButtons.includes(id)) }))}
+              style={{ width: 22, height: 22, accentColor: C.green, flex: "none" }}
+            />
+          </label>
+        );
+      })}
     </Sheet>
   );
 }
