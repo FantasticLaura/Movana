@@ -3,7 +3,7 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import { loadCamdenData } from "@/context/DataProvider";
 import { DEMO_JOURNEYS } from "@/data/journeys";
 import { isOpen } from "@/lib/openingHours";
-import { buildPrefs, chooseRoutes, DEFAULT_SCORING, inCamden, needFlags, BUILT_IN_NEEDS, planVariants, scoreVariants } from "@/lib/movana";
+import { buildPrefs, cachedVariants, chooseRoutes, DEFAULT_SCORING, inCamden, needFlags, BUILT_IN_NEEDS, scoreVariants } from "@/lib/movana";
 import { mergeOrCreateReport } from "@/lib/communityIntelligence";
 import { fallbackInterpretReport } from "@/lib/interpret";
 
@@ -63,11 +63,10 @@ describe("scoring", () => {
   });
 });
 
-describe("planVariants", () => {
-  it("falls back to cached CamZen journeys when the router is unreachable", async () => {
+describe("cached fallback", () => {
+  it("returns CamZen's cached journeys when the path network is unavailable", () => {
     const j = DEMO_JOURNEYS[0]!;
-    const r = await planVariants(j.from.coords, j.to.coords, data.datasets, data.spatial, new Date());
-    expect(r.source).toBe("cached");
-    expect(r.variants).toHaveLength(2);
+    expect(cachedVariants(j.from.coords, j.to.coords)).toHaveLength(2);
+    expect(cachedVariants([-0.2, 51.55], [-0.19, 51.56])).toBeNull();
   });
 });

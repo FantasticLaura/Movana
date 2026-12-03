@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useApp } from "@/App";
 import type { Group } from "@/store";
 import { C, FONT, Sheet, inputStyle, primaryBtn } from "@/ui";
+import GroupScreen from "@/screens/Group";
 
 const GROUP_ICON: Record<Group["icon"], string> = {
   leaf: '<path d="M5 19C5 10 10 5 19 5c0 9-5 14-14 14z"/><path d="M5 19L19 5"/>',
@@ -14,7 +15,7 @@ const GROUP_ICON: Record<Group["icon"], string> = {
 const fmt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k` : String(n));
 const shadow = "0 2px 10px rgba(24,48,42,.1)";
 
-function GIcon({ g }: { g: Group }) {
+export function GIcon({ g }: { g: Group }) {
   return (
     <span style={{ flex: "none", width: 48, height: 48, borderRadius: 24, background: g.color, display: "flex", alignItems: "center", justifyContent: "center" }}>
       <svg
@@ -38,6 +39,7 @@ export default function CommunityScreen() {
   const { state, update } = app;
   const [q, setQ] = useState("");
   const [creating, setCreating] = useState(false);
+  const [openId, setOpenId] = useState<string | null>(null);
   const mine = state.groups.filter((g) => g.joined);
   const discover = state.groups.filter((g) => !g.joined && (!q.trim() || `${g.name} ${g.detail}`.toLowerCase().includes(q.trim().toLowerCase())));
   const setG = (id: string, patch: Partial<Group>) => update((s) => ({ ...s, groups: s.groups.map((g) => (g.id === id ? { ...g, ...patch } : g)) }));
@@ -134,10 +136,18 @@ export default function CommunityScreen() {
             <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
               {mine.length === 0 && <span style={{ fontSize: 13, fontWeight: 600, color: C.muted }}>Join a group below or create your own.</span>}
               {mine.map((g) => (
-                <div key={g.id} style={{ position: "relative", display: "flex", alignItems: "center", gap: 14, background: g.tint, borderRadius: 18, padding: "12px 14px", boxShadow: shadow }}>
+                <div
+                  key={g.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Open ${g.name}`}
+                  onClick={() => setOpenId(g.id)}
+                  onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), setOpenId(g.id))}
+                  style={{ position: "relative", display: "flex", alignItems: "center", gap: 12, background: g.tint, borderRadius: 18, padding: "12px 12px 12px 14px", boxShadow: shadow, cursor: "pointer" }}
+                >
                   <GIcon g={g} />
                   <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
-                    <span style={{ fontSize: 15, fontWeight: 800, color: C.ink }}>{g.name}</span>
+                    <span style={{ fontSize: 15, fontWeight: 800, color: C.ink, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{g.name}</span>
                     <span style={{ fontSize: 12, fontWeight: 600, color: C.muted }}>
                       {fmt(g.members)} members{g.online ? ` · ${g.online} online` : ""}
                     </span>
@@ -166,7 +176,10 @@ export default function CommunityScreen() {
                   <button
                     aria-label={g.notify ? `Mute ${g.name}` : `Turn on notifications for ${g.name}`}
                     aria-pressed={g.notify}
-                    onClick={() => setG(g.id, { notify: !g.notify })}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setG(g.id, { notify: !g.notify });
+                    }}
                     style={{ flex: "none", width: 44, height: 44, borderRadius: 22, border: 0, background: "#fff", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" }}
                   >
                     <svg viewBox="0 0 24 24" width="18" height="18" fill={g.notify ? C.green : "none"} stroke={g.notify ? "none" : C.muted} strokeWidth="2" aria-hidden="true">
@@ -175,8 +188,12 @@ export default function CommunityScreen() {
                   </button>
                   <button
                     aria-label={`Leave ${g.name}`}
-                    onClick={() => setG(g.id, { joined: false })}
-                    style={{ position: "absolute", right: 8, bottom: -10, border: 0, background: "none", font: `700 11px ${FONT}`, color: C.muted, cursor: "pointer" }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setG(g.id, { joined: false, members: Math.max(0, g.members - 1) });
+                      app.toast(`Left ${g.name}`);
+                    }}
+                    style={{ flex: "none", height: 32, padding: "0 10px", borderRadius: 16, border: `1.5px solid ${C.chipLine}`, background: "#fff", font: `800 12px ${FONT}`, color: C.muted, cursor: "pointer" }}
                   >
                     Leave
                   </button>
@@ -203,7 +220,15 @@ export default function CommunityScreen() {
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               {discover.length === 0 && <span style={{ fontSize: 13, fontWeight: 600, color: C.muted }}>No communities found.</span>}
               {discover.map((g) => (
-                <div key={g.id} style={{ display: "flex", alignItems: "flex-start", gap: 14, background: g.tint, borderRadius: 18, padding: 14, boxShadow: shadow }}>
+                <div
+                  key={g.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Preview ${g.name}`}
+                  onClick={() => setOpenId(g.id)}
+                  onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), setOpenId(g.id))}
+                  style={{ display: "flex", alignItems: "flex-start", gap: 14, background: g.tint, borderRadius: 18, padding: 14, boxShadow: shadow, cursor: "pointer" }}
+                >
                   <GIcon g={g} />
                   <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
                     <span style={{ fontSize: 15, fontWeight: 800, color: C.ink }}>{g.name}</span>
@@ -212,7 +237,8 @@ export default function CommunityScreen() {
                   </div>
                   <button
                     aria-label={`Join ${g.name}`}
-                    onClick={() => {
+                    onClick={(e) => {
+                      e.stopPropagation();
                       setG(g.id, { joined: true, notify: true, members: g.members + 1 });
                       app.toast(`Joined ${g.name}`);
                     }}
@@ -238,6 +264,7 @@ export default function CommunityScreen() {
         </div>
       </div>
       {creating && <CreateGroupSheet onClose={() => setCreating(false)} />}
+      {openId && <GroupScreen groupId={openId} onBack={() => setOpenId(null)} />}
     </>
   );
 }

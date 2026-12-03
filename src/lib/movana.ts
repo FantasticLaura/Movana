@@ -1,9 +1,10 @@
 import { lineString, point } from "@turf/helpers";
+import { routeTwo, type CostContext, type WalkGraph } from "@/lib/router";
 import pointToLineDistance from "@turf/point-to-line-distance";
 import type { SpatialIndices } from "@/context/DataProvider";
 import { DEMO_JOURNEYS, CAMDEN_PLACES } from "@/data/journeys";
 import { evaluateReportPenalty, getEffectiveWeights, DEFAULT_WEIGHTS } from "@/lib/communityIntelligence";
-import { distM, splitPolyline } from "@/lib/geo";
+import { distM, SpatialGrid } from "@/lib/geo";
 import { isOpen } from "@/lib/openingHours";
 import { scoreRoute, computeNearestSafeHavenGuidance } from "@/lib/routeScoring";
 import type { CommunityReport, PreferenceWeights, TravelMode } from "@/types/community";
@@ -252,140 +253,33 @@ export function nearestStreet(c: LngLat, spatial: SpatialIndices): string {
 }
 
 /* ------------------------------------------------------------------ */
-/* Routing                                                             */
+/* Routing (in-browser, Camden OSM path network)                       */
 /* ------------------------------------------------------------------ */
 
-const OSRM = "https://routing.openstreetmap.de/routed-foot/route/v1/foot";
-
-async function fetchOsrm(waypoints: LngLat[], alternatives: boolean, signal?: AbortSignal): Promise<RouteVariant[]> {
-  const coordStr = waypoints.map(([lon, lat]) => `${lon.toFixed(6)},${lat.toFixed(6)}`).join(";");
-  const url = `${OSRM}/${coordStr}?overview=full&geometries=geojson&steps=true${alternatives ? "&alternatives=3" : ""}`;
-  const r = await fetch(url, { signal });
-  if (!r.ok) throw new Error(`Routing failed (${r.status})`);
-  const data = (await r.json()) as {
-    code: string;
-    routes?: {
-      distance: number;
-      duration: number;
-      geometry: { coordinates: LngLat[] };
-      legs: { steps: { name: string; distance: number; maneuver: { type: string; modifier?: string; location: LngLat } }[] }[];
-    }[];
-  };
-  if (data.code !== "Ok" || !data.routes?.length) throw new Error("No walking route found");
-  return data.routes.map((rt) => ({
-    coordinates: rt.geometry.coordinates,
-    distanceM: Math.round(rt.distance),
-    durationS: Math.round(rt.duration),
-    steps: rt.legs.flatMap((l) =>
-      l.steps.map((s) => ({
-        name: s.name,
-        distanceM: Math.round(s.distance),
-        instruction: [s.maneuver.type, s.maneuver.modifier].filter(Boolean).join(" "),
-        location: s.maneuver.location,
-      })),
-    ),
-  }));
-}
-
-/** Fraction of route A's sample points that lie within 25 m of route B. */
-function overlap(a: RouteVariant, b: RouteVariant): number {
-  const chunks = splitPolyline(a.coordinates, 60);
-  if (!chunks.length) return 1;
-  const line = lineString(b.coordinates);
-  let close = 0;
-  for (const c of chunks) {
-    const mid = c.coords[Math.floor(c.coords.length / 2)] ?? c.coords[0]!;
-    if (pointToLineDistance(point(mid), line, { units: "meters" }) <= 25) close++;
-  }
-  return close / chunks.length;
-}
-
-function offsetPoint([lon, lat]: LngLat, dxM: number, dyM: number): LngLat {
-  const mPerDegLat = 111_320;
-  const mPerDegLon = 111_320 * Math.cos((lat * Math.PI) / 180);
-  return [lon + dxM / mPerDegLon, lat + dyM / mPerDegLat];
-}
-
-/**
- * Candidate via-points for a safer variant, generalising CamZen's hand-picked "safestWaypoints":
- * the brightest street-light clusters either side of the direct line, and open Safe Havens near it.
- */
-function safeViaPoints(from: LngLat, to: LngLat, datasets: CamdenDatasets, spatial: SpatialIndices, date: Date): LngLat[] {
-  const mid: LngLat = [(from[0] + to[0]) / 2, (from[1] + to[1]) / 2];
-  const d = distM(from, to);
-  const mPerDegLon = 111_320 * Math.cos((mid[1] * Math.PI) / 180);
-  const dx = (to[0] - from[0]) * mPerDegLon;
-  const dy = (to[1] - from[1]) * 111_320;
-  const len = Math.hypot(dx, dy) || 1;
-  const px = -dy / len;
-  const py = dx / len;
-  const offset = Math.max(120, Math.min(450, d * 0.22));
-  const vias: LngLat[] = [];
-  for (const side of [1, -1]) {
-    const target = offsetPoint(mid, px * offset * side, py * offset * side);
-    const lights = spatial.lights.queryRadius(target, 140);
-    if (lights.length >= 3) {
-      const best = lights.reduce((a, b) => (b.properties.w > a.properties.w ? b : a));
-      vias.push(best.geometry.coordinates);
-    }
-  }
-  const havens = datasets.safeHavens.features
-    .filter((h) => isOpen(h.properties.opening_hours, date))
-    .map((h) => ({ h, extra: distM(from, h.geometry.coordinates) + distM(h.geometry.coordinates, to) - d }))
-    .filter((x) => x.extra < Math.max(250, d * 0.35))
-    .sort((a, b) => a.extra - b.extra);
-  if (havens[0]) vias.push(havens[0].h.geometry.coordinates);
-  return vias.slice(0, 3);
-}
+export interface PlanContext extends CostContext {}
 
 export interface PlanResult {
   variants: RouteVariant[];
-  source: "osrm" | "cached";
+  source: "graph" | "cached";
 }
 
-/** Fastest + safer candidates between any two points in Camden. Falls back to CamZen's cached journeys offline. */
-export async function planVariants(
-  from: LngLat,
-  to: LngLat,
-  datasets: CamdenDatasets,
-  spatial: SpatialIndices,
-  date: Date,
-  signal?: AbortSignal,
-): Promise<PlanResult> {
-  const cached = DEMO_JOURNEYS.find(
+/** CamZen's cached demo journeys, used only if the bundled path network can't load. */
+export function cachedVariants(from: LngLat, to: LngLat): RouteVariant[] | null {
+  const j = DEMO_JOURNEYS.find(
     (j) =>
       (distM(j.from.coords, from) < 180 && distM(j.to.coords, to) < 180) ||
       (distM(j.from.coords, to) < 180 && distM(j.to.coords, from) < 180),
   );
-  try {
-    const base = await fetchOsrm([from, to], true, signal);
-    const variants = [...base];
-    for (const via of safeViaPoints(from, to, datasets, spatial, date)) {
-      try {
-        await new Promise((r) => setTimeout(r, 250));
-        const [v] = await fetchOsrm([from, via, to], false, signal);
-        if (v) variants.push(v);
-      } catch (e) {
-        if ((e as Error).name === "AbortError") throw e;
-      }
-    }
-    const fastest = Math.min(...variants.map((v) => v.durationS));
-    const unique: RouteVariant[] = [];
-    for (const v of variants.sort((a, b) => a.durationS - b.durationS)) {
-      if (v.durationS > fastest * 1.7 + 240) continue;
-      if (unique.some((u) => overlap(v, u) > 0.9 && overlap(u, v) > 0.9)) continue;
-      unique.push(v);
-    }
-    return { variants: unique.slice(0, 4), source: "osrm" };
-  } catch (e) {
-    if ((e as Error).name === "AbortError") throw e;
-    if (cached) {
-      const reversed = distM(cached.from.coords, to) < 180;
-      const flip = (v: RouteVariant): RouteVariant => (reversed ? { ...v, coordinates: [...v.coordinates].reverse() } : v);
-      return { variants: [flip(cached.fastest), flip(cached.safest)], source: "cached" };
-    }
-    throw e;
-  }
+  if (!j) return null;
+  const reversed = distM(j.from.coords, to) < 180;
+  const flip = (v: RouteVariant): RouteVariant => (reversed ? { ...v, coordinates: [...v.coordinates].reverse() } : v);
+  return [flip(j.fastest), flip(j.safest)];
+}
+
+/** Fastest + Safest-for-you between any two points in Camden. */
+export function planRoutes(graph: WalkGraph, spatial: SpatialIndices, from: LngLat, to: LngLat, ctx: PlanContext): PlanResult {
+  const { fastest, safest } = routeTwo(graph, spatial, from, to, ctx);
+  return { variants: safest ? [fastest, safest] : [fastest], source: "graph" };
 }
 
 /* ------------------------------------------------------------------ */
@@ -426,7 +320,11 @@ export function scoreVariants(
   const weights = getEffectiveWeights(prefs);
   const fastestS = Math.min(...variants.map((v) => v.durationS));
   return variants.map((route, i) => {
-    const analysis = scoreRoute(route, datasets, spatial, date, prefs);
+    // Routes from the bundled path network know exactly which steps they use (instead of "steps point within 15 m")
+    const sp: SpatialIndices = route.meta
+      ? { ...spatial, steps: new SpatialGrid(route.meta.stepsPoints.map((c) => ({ type: "Feature" as const, geometry: { type: "Point" as const, coordinates: c }, properties: { name: "Steps", highway: "steps" } })), 50) }
+      : spatial;
+    const analysis = scoreRoute(route, datasets, sp, date, prefs);
     const line = lineString(route.coordinates);
     let reportPenalty = 0;
     let userInputPenalty = 0;
@@ -442,7 +340,14 @@ export function scoreVariants(
       if (flags.widePaths && (r.category === "blocked_pavement" || NARROW_WORDS.some((w) => text.includes(w)))) userInputPenalty += 14;
       if (flags.lowSlope && STEEP_WORDS.some((w) => text.includes(w))) userInputPenalty += 14;
     }
-    const streets = Array.from(new Set(analysis.segments.map((s) => s.streetName)));
+    if (route.meta) {
+      // OpenStreetMap width / incline tags where mapped
+      if (flags.widePaths) userInputPenalty += Math.min(14, Math.round(route.meta.narrowM / 10));
+      if (flags.lowSlope) userInputPenalty += Math.min(14, Math.round(route.meta.steepM / 15));
+    }
+    const streets = route.steps.length
+      ? Array.from(new Set(route.steps.map((s) => s.name).filter((n) => n && !["destination", "footpath", "steps", "unnamed street"].includes(n))))
+      : Array.from(new Set(analysis.segments.map((s) => s.streetName)));
     for (const st of streets) {
       const f = streetFlags[st];
       if (!f) continue;
@@ -456,7 +361,7 @@ export function scoreVariants(
     const failReason = prefs.stepFree && hasSteps ? "steps" : blocked ? "blocked" : null;
     const adjusted = Math.max(0, Math.min(100, Math.round(analysis.avgSafety - reportPenalty - userInputPenalty - detourPenalty)));
     return {
-      key: `v${i}`,
+      key: route.meta?.kind === "safest" || (!route.meta && i === 1) ? "safest" : "fastest",
       route,
       analysis,
       adjusted,

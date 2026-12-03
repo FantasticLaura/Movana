@@ -6,53 +6,164 @@ import type { Layers } from "@/store";
 import { CAMDEN_CENTER, havenOpenNow } from "@/lib/movana";
 import { C, pinHtml } from "@/ui";
 
-/* Same basemap as CamZen (CARTO Voyager), recoloured to the Movana palette */
-const STYLE_URL = "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json";
+/*
+ * Basemap: Camden from OpenStreetMap (© OpenStreetMap contributors), bundled as vector tiles in
+ * public/data/basemap.json (built by scripts/build-data.mjs + tippecanoe + scripts/pack-basemap.mjs) and drawn in the Movana palette.
+ * No tile server is needed, so the map looks the same offline and inside the claude.ai sandbox.
+ */
+const FONT_STACK = ["OpenSansSemibold"];
 
-const FALLBACK_STYLE: StyleSpecification = {
-  version: 8,
-  sources: {},
-  layers: [{ id: "background", type: "background", paint: { "background-color": C.land } }],
-};
-
-function recolour(map: MlMap) {
-  const style = map.getStyle();
-  for (const l of style.layers ?? []) {
-    const id = l.id.toLowerCase();
-    const set = (prop: string, value: unknown) => {
-      try {
-        map.setPaintProperty(l.id, prop, value);
-      } catch {
-        /* property not applicable */
-      }
-    };
-    if (l.type === "background") set("background-color", C.land);
-    else if (l.type === "fill") {
-      if (id.includes("water")) set("fill-color", C.water);
-      else if (id.includes("park") || id.includes("green") || id.includes("wood") || id.includes("grass") || id.includes("cemetery") || id.includes("pitch"))
-        set("fill-color", C.park);
-      else if (id.includes("building")) {
-        set("fill-color", "#DCE7DF");
-        set("fill-outline-color", "#D2DED6");
-      } else set("fill-color", C.land);
-    } else if (l.type === "line") {
-      if (id.includes("water") || id.includes("river")) set("line-color", C.water);
-      else if (id.includes("rail")) set("line-color", "#C9D6CE");
-      else if (id.includes("case") || id.includes("casing")) set("line-color", C.line);
-      else if (id.includes("road") || id.includes("bridge") || id.includes("tunnel") || id.includes("path") || id.includes("street")) set("line-color", "#ffffff");
-      else if (id.includes("boundary") || id.includes("admin")) set("line-color", "#C9D6CE");
-    } else if (l.type === "symbol") {
-      set("text-color", C.muted);
-      set("text-halo-color", "#ffffff");
-      if (id.includes("poi")) {
-        try {
-          map.setLayoutProperty(l.id, "visibility", "none");
-        } catch {
-          /* ignore */
-        }
-      }
-    }
+/* Tiles and glyphs are packed into one JSON file (scripts/pack-basemap.mjs) and served to MapLibre
+   through the "movana://" protocol, so no tile server or .pbf hosting is needed. */
+interface BasemapBundle {
+  tiles: Record<string, string>;
+  glyphs: Record<string, string>;
+}
+let bundlePromise: Promise<BasemapBundle> | null = null;
+const loadBundle = () =>
+  (bundlePromise ??= fetch(`${import.meta.env.BASE_URL}data/basemap.json`).then((r) => {
+    if (!r.ok) throw new Error(`basemap ${r.status}`);
+    return r.json() as Promise<BasemapBundle>;
+  }));
+const decoded = new Map<string, ArrayBuffer>();
+function b64(key: string, s: string): ArrayBuffer {
+  let buf = decoded.get(key);
+  if (!buf) {
+    const bin = atob(s);
+    const u = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    buf = u.buffer;
+    decoded.set(key, buf);
   }
+  // MapLibre transfers the buffer to its worker, so hand over a copy
+  return buf.slice(0);
+}
+let protocolAdded = false;
+function ensureProtocol() {
+  if (protocolAdded) return;
+  protocolAdded = true;
+  maplibregl.addProtocol("movana", async (params) => {
+    const [kind, ...rest] = params.url.replace("movana://", "").split("/");
+    const key = decodeURIComponent(rest.join("/"));
+    const b = await loadBundle();
+    const s = kind === "tiles" ? b.tiles[key] : b.glyphs[key];
+    // Tiles outside Camden simply don't exist: return an empty tile
+    return { data: s ? b64(`${kind}/${key}`, s) : new ArrayBuffer(0) };
+  });
+}
+
+const ROAD_W = (major: number, minor: number, service: number, path: number) =>
+  ["match", ["get", "c"], "major", major, "minor", minor, "service", service, path] as unknown as number;
+
+function movanaStyle(): StyleSpecification {
+  const z = (lo: number, hi: number) => ["interpolate", ["exponential", 1.6], ["zoom"], 13, lo, 18, hi] as unknown as number;
+  return {
+    version: 8,
+    glyphs: "movana://glyphs/{fontstack}/{range}",
+    sources: {
+      camden: {
+        type: "vector",
+        tiles: ["movana://tiles/{z}/{x}/{y}"],
+        minzoom: 12,
+        maxzoom: 14,
+        bounds: [-0.2227, 51.5054, -0.0966, 51.5806],
+        attribution: "© OpenStreetMap contributors",
+      },
+    },
+    layers: [
+      { id: "background", type: "background", paint: { "background-color": C.land } },
+      { id: "green", type: "fill", source: "camden", "source-layer": "green", paint: { "fill-color": C.park } },
+      { id: "water-area", type: "fill", source: "camden", "source-layer": "water", filter: ["==", ["get", "k"], "area"], paint: { "fill-color": C.water } },
+      {
+        id: "water-line",
+        type: "line",
+        source: "camden",
+        "source-layer": "water",
+        filter: ["==", ["get", "k"], "line"],
+        layout: { "line-cap": "round", "line-join": "round" },
+        paint: { "line-color": C.water, "line-width": z(4, 22) },
+      },
+      {
+        id: "buildings",
+        type: "fill",
+        source: "camden",
+        "source-layer": "buildings",
+        minzoom: 14,
+        paint: { "fill-color": "#DCE7DF", "fill-outline-color": "#CBDBD1", "fill-opacity": ["interpolate", ["linear"], ["zoom"], 14, 0, 15, 1] },
+      },
+      {
+        id: "rail",
+        type: "line",
+        source: "camden",
+        "source-layer": "rail",
+        paint: { "line-color": "#B9C9BF", "line-width": ["interpolate", ["linear"], ["zoom"], 12, 1, 17, 3], "line-dasharray": [3, 2] },
+      },
+      {
+        id: "roads-casing",
+        type: "line",
+        source: "camden",
+        "source-layer": "roads",
+        filter: ["in", ["get", "c"], ["literal", ["major", "minor"]]],
+        layout: { "line-cap": "round", "line-join": "round" },
+        paint: { "line-color": "#D3E0D7", "line-width": ["interpolate", ["exponential", 1.6], ["zoom"], 12, ROAD_W(2.5, 1.2, 0, 0), 18, ROAD_W(30, 20, 0, 0)] },
+      },
+      {
+        id: "paths",
+        type: "line",
+        source: "camden",
+        "source-layer": "roads",
+        minzoom: 14,
+        filter: ["in", ["get", "c"], ["literal", ["path", "service"]]],
+        layout: { "line-cap": "round", "line-join": "round" },
+        paint: { "line-color": "#FFFFFF", "line-opacity": 0.85, "line-width": ["interpolate", ["exponential", 1.6], ["zoom"], 14, 1, 18, ROAD_W(0, 0, 8, 5)] },
+      },
+      {
+        id: "path-steps",
+        type: "line",
+        source: "camden",
+        "source-layer": "roads",
+        minzoom: 15,
+        filter: ["==", ["get", "c"], "steps"],
+        paint: { "line-color": "#C9B58A", "line-width": ["interpolate", ["linear"], ["zoom"], 15, 2, 18, 6], "line-dasharray": [0.6, 0.4] },
+      },
+      {
+        id: "roads",
+        type: "line",
+        source: "camden",
+        "source-layer": "roads",
+        filter: ["in", ["get", "c"], ["literal", ["major", "minor"]]],
+        layout: { "line-cap": "round", "line-join": "round" },
+        paint: { "line-color": "#FFFFFF", "line-width": ["interpolate", ["exponential", 1.6], ["zoom"], 12, ROAD_W(1.6, 0.6, 0, 0), 18, ROAD_W(26, 17, 0, 0)] },
+      },
+      {
+        id: "road-labels",
+        type: "symbol",
+        source: "camden",
+        "source-layer": "roads",
+        minzoom: 14.5,
+        filter: ["all", ["has", "n"], ["in", ["get", "c"], ["literal", ["major", "minor"]]]],
+        layout: {
+          "symbol-placement": "line",
+          "text-field": ["get", "n"],
+          "text-font": FONT_STACK,
+          "text-size": ["interpolate", ["linear"], ["zoom"], 14.5, 10, 18, 13],
+          "text-max-angle": 30,
+          "symbol-spacing": 260,
+        },
+        paint: { "text-color": C.muted, "text-halo-color": "#FFFFFF", "text-halo-width": 1.6 },
+      },
+      {
+        id: "water-labels",
+        type: "symbol",
+        source: "camden",
+        "source-layer": "water",
+        minzoom: 14,
+        filter: ["all", ["has", "n"], ["==", ["get", "k"], "line"]],
+        layout: { "symbol-placement": "line", "text-field": ["get", "n"], "text-font": FONT_STACK, "text-size": 11, "symbol-spacing": 400 },
+        paint: { "text-color": "#4F8CA8", "text-halo-color": C.water, "text-halo-width": 1.2 },
+      },
+    ],
+  };
 }
 
 export interface MapRoute {
@@ -72,6 +183,11 @@ export interface MapPin {
   detail?: string;
 }
 
+interface Transit {
+  stations: { c: LngLat; n: string; k: "tube" | "overground" | "rail" }[];
+  stops: { c: LngLat; n: string; r?: string }[];
+}
+
 interface Props {
   datasets: CamdenDatasets | null;
   layers: Layers;
@@ -79,55 +195,83 @@ interface Props {
   origin?: LngLat | null;
   dest?: LngLat | null;
   walker?: LngLat | null;
+  guidance?: LngLat[] | null;
   pins: MapPin[];
   fitKey: string;
   padding: { top: number; bottom: number };
   date: Date;
   onLongPress?: (c: LngLat) => void;
+  onRouteClick?: (id: string) => void;
   style?: React.CSSProperties;
 }
 
 const EMPTY = { type: "FeatureCollection" as const, features: [] };
+let transitPromise: Promise<Transit> | null = null;
+const loadTransit = () =>
+  (transitPromise ??= fetch(`${import.meta.env.BASE_URL}data/transit.json`)
+    .then((r) => r.json() as Promise<Transit>)
+    .catch(() => ({ stations: [], stops: [] })));
 
 export default function MapView(p: Props) {
   const el = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MlMap | null>(null);
-  const [ready, setReady] = useState(0); // style version: bumps after every style load (incl. fallback)
+  const [ready, setReady] = useState(0);
+  const [transit, setTransit] = useState<Transit | null>(null);
   const markers = useRef<Marker[]>([]);
   const endpoints = useRef<Marker[]>([]);
   const walkerM = useRef<Marker | null>(null);
   const popup = useRef<maplibregl.Popup | null>(null);
   const longPressCb = useRef(p.onLongPress);
   longPressCb.current = p.onLongPress;
+  const routeClickCb = useRef(p.onRouteClick);
+  routeClickCb.current = p.onRouteClick;
 
   /* init */
   useEffect(() => {
     if (!el.current) return;
     const map = new maplibregl.Map({
       container: el.current,
-      style: STYLE_URL,
+      style: (ensureProtocol(), movanaStyle()),
       center: CAMDEN_CENTER,
       zoom: 14,
+      minZoom: 11.5,
+      maxZoom: 18.5,
       attributionControl: { compact: true },
       dragRotate: false,
       pitchWithRotate: false,
     });
     map.touchZoomRotate.disableRotation();
     mapRef.current = map;
-    let fellBack = false;
-    map.on("error", (e) => {
-      // Basemap blocked or offline: keep the app usable on a plain Movana-coloured background
-      if (!fellBack && !map.isStyleLoaded() && String(e.error?.message ?? "").match(/style|fetch|Failed/i)) {
-        fellBack = true;
-        map.setStyle(FALLBACK_STYLE);
-      }
-    });
+    const showPopup = (c: LngLat, title: string, detail?: string) => {
+      popup.current?.remove();
+      popup.current = new maplibregl.Popup({ offset: 12, closeButton: false, maxWidth: "240px" })
+        .setLngLat(c)
+        .setHTML(`<div style="font:800 13px Nunito,sans-serif;color:${C.ink}">${escape(title)}</div>${detail ? `<div style="font:600 12px Nunito,sans-serif;color:${C.muted};margin-top:2px">${escape(detail)}</div>` : ""}`)
+        .addTo(map);
+    };
     map.on("style.load", () => {
-      recolour(map);
       addOverlayLayers(map);
       setReady((r) => r + 1);
-      map.fire("movana:refresh");
     });
+    map.on("click", "routes-hit", (e) => {
+      const id = e.features?.[0]?.properties?.id;
+      if (id) routeClickCb.current?.(String(id));
+    });
+    map.on("click", "stations", (e) => {
+      const f = e.features?.[0];
+      if (!f) return;
+      const k = f.properties.k as string;
+      showPopup((f.geometry as GeoJSON.Point).coordinates as LngLat, String(f.properties.n), k === "tube" ? "Underground station" : k === "overground" ? "Overground station" : "Rail station");
+    });
+    map.on("click", "bus-stops", (e) => {
+      const f = e.features?.[0];
+      if (!f) return;
+      showPopup((f.geometry as GeoJSON.Point).coordinates as LngLat, String(f.properties.n), f.properties.r ? `Bus stop ${f.properties.r}` : "Bus stop");
+    });
+    for (const l of ["stations", "bus-stops", "routes-hit"]) {
+      map.on("mouseenter", l, () => (map.getCanvas().style.cursor = "pointer"));
+      map.on("mouseleave", l, () => (map.getCanvas().style.cursor = ""));
+    }
     // Long-press (touch) / right-click (mouse) to choose a point
     let timer: number | undefined;
     let startPt: { x: number; y: number } | null = null;
@@ -145,6 +289,7 @@ export default function MapView(p: Props) {
     map.on("contextmenu", (e) => longPressCb.current?.([e.lngLat.lng, e.lngLat.lat]));
     const ro = new ResizeObserver(() => map.resize());
     ro.observe(el.current);
+    loadTransit().then(setTransit);
     return () => {
       ro.disconnect();
       map.remove();
@@ -169,7 +314,23 @@ export default function MapView(p: Props) {
     vis(map, ["noise-circles"], L.loudRoads);
     vis(map, ["bike-circles"], L.bikeTheft);
     vis(map, ["steps-circles"], L.steps);
+    vis(map, ["stations", "station-labels"], L.tubeRail);
+    vis(map, ["bus-stops", "bus-stop-letters"], L.busStops);
   }, [ready, p.datasets, p.layers]);
+
+  /* public transport */
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !ready || !transit) return;
+    setData(map, "stations", {
+      type: "FeatureCollection",
+      features: transit.stations.map((s) => ({ type: "Feature", properties: { n: s.n, k: s.k }, geometry: { type: "Point", coordinates: s.c } })),
+    });
+    setData(map, "busstops", {
+      type: "FeatureCollection",
+      features: transit.stops.map((s) => ({ type: "Feature", properties: { n: s.n, r: s.r ?? "" }, geometry: { type: "Point", coordinates: s.c } })),
+    });
+  }, [ready, transit]);
 
   /* routes */
   useEffect(() => {
@@ -180,11 +341,24 @@ export default function MapView(p: Props) {
       type: "FeatureCollection",
       features: ordered.map((r) => ({
         type: "Feature",
-        properties: { color: r.color, primary: r.primary ? 1 : 0 },
+        properties: { id: r.id, color: r.color, primary: r.primary ? 1 : 0 },
         geometry: { type: "LineString", coordinates: r.coords },
       })),
     });
   }, [ready, p.routes]);
+
+  /* "I feel followed" guidance (red → green, as in CamZen) */
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !ready) return;
+    setData(map, "guidance", p.guidance && p.guidance.length > 1 ? { type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: p.guidance } } : EMPTY);
+    if (p.guidance && p.guidance.length > 1) {
+      const b = new maplibregl.LngLatBounds(p.guidance[0]!, p.guidance[0]!);
+      for (const c of p.guidance) b.extend(c);
+      map.fitBounds(b, { padding: { top: p.padding.top, bottom: p.padding.bottom, left: 40, right: 80 }, duration: 700, maxZoom: 17 });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, p.guidance]);
 
   /* fit */
   useEffect(() => {
@@ -294,9 +468,10 @@ function vis(map: MlMap, ids: string[], on: boolean) {
 }
 
 function addOverlayLayers(map: MlMap) {
-  for (const id of ["lights", "crimes", "noise", "bikes", "steps", "routes"]) {
+  for (const id of ["lights", "crimes", "noise", "bikes", "steps", "routes", "stations", "busstops"]) {
     if (!map.getSource(id)) map.addSource(id, { type: "geojson", data: EMPTY });
   }
+  if (!map.getSource("guidance")) map.addSource("guidance", { type: "geojson", data: EMPTY, lineMetrics: true });
   const none = { visibility: "none" as const };
   // Poor lighting view: dim the map, lit streets glow (as CamZen's street-lighting layer)
   map.addLayer({ id: "night-shade", type: "background", layout: none, paint: { "background-color": C.ink, "background-opacity": 0.45 } });
@@ -358,7 +533,57 @@ function addOverlayLayers(map: MlMap) {
     layout: none,
     paint: { "circle-color": C.amber, "circle-radius": ["interpolate", ["linear"], ["zoom"], 12, 2.5, 16, 6], "circle-stroke-color": C.ink, "circle-stroke-width": 1 },
   });
-  // Route (design: white casing 14, colour 8)
+  // Public transport (OpenStreetMap): stations as Movana roundels, bus stops as small pins
+  map.addLayer({
+    id: "bus-stops",
+    type: "circle",
+    source: "busstops",
+    layout: none,
+    minzoom: 14,
+    paint: {
+      "circle-color": C.terracotta,
+      "circle-radius": ["interpolate", ["linear"], ["zoom"], 14, 3, 17, 8],
+      "circle-stroke-color": "#fff",
+      "circle-stroke-width": ["interpolate", ["linear"], ["zoom"], 14, 1, 17, 2],
+    },
+  });
+  map.addLayer({
+    id: "bus-stop-letters",
+    type: "symbol",
+    source: "busstops",
+    layout: { visibility: "none", "text-field": ["get", "r"], "text-font": FONT_STACK, "text-size": 9, "text-allow-overlap": true },
+    minzoom: 16.5,
+    paint: { "text-color": "#fff" },
+  });
+  map.addLayer({
+    id: "stations",
+    type: "circle",
+    source: "stations",
+    layout: none,
+    paint: {
+      "circle-color": "#fff",
+      "circle-radius": ["interpolate", ["linear"], ["zoom"], 12, 4, 16, 9],
+      "circle-stroke-color": ["match", ["get", "k"], "tube", C.blueDeep, "overground", "#A6791F", C.forest],
+      "circle-stroke-width": ["interpolate", ["linear"], ["zoom"], 12, 2.5, 16, 4.5],
+    },
+  });
+  map.addLayer({
+    id: "station-labels",
+    type: "symbol",
+    source: "stations",
+    minzoom: 13,
+    layout: {
+      visibility: "none",
+      "text-field": ["get", "n"],
+      "text-font": FONT_STACK,
+      "text-size": ["interpolate", ["linear"], ["zoom"], 13, 10, 17, 13],
+      "text-offset": [0, 1.3],
+      "text-anchor": "top",
+      "text-max-width": 8,
+    },
+    paint: { "text-color": C.blueDeep, "text-halo-color": "#fff", "text-halo-width": 1.6 },
+  });
+  // Routes (design: white casing 14, colour 8); a wide invisible line makes them easy to tap
   map.addLayer({
     id: "routes-casing",
     type: "line",
@@ -372,5 +597,20 @@ function addOverlayLayers(map: MlMap) {
     source: "routes",
     layout: { "line-cap": "round", "line-join": "round" },
     paint: { "line-color": ["get", "color"], "line-width": ["case", ["==", ["get", "primary"], 1], 8, 6] },
+  });
+  map.addLayer({ id: "routes-hit", type: "line", source: "routes", paint: { "line-color": "#000", "line-opacity": 0, "line-width": 24 } });
+  map.addLayer({
+    id: "guidance-casing",
+    type: "line",
+    source: "guidance",
+    layout: { "line-cap": "round", "line-join": "round" },
+    paint: { "line-color": "#fff", "line-width": 14 },
+  });
+  map.addLayer({
+    id: "guidance-line",
+    type: "line",
+    source: "guidance",
+    layout: { "line-cap": "round", "line-join": "round" },
+    paint: { "line-width": 8, "line-gradient": ["interpolate", ["linear"], ["line-progress"], 0, C.terracotta, 0.5, C.amber, 1, C.green] },
   });
 }

@@ -26,6 +26,8 @@ export const FONT = "'Nunito', sans-serif";
 
 /* Icon paths copied from the design artboards (24×24, stroke icons) */
 export const ICON: Record<string, string> = {
+  tube: '<circle cx="12" cy="12" r="6.5" fill="none"/><path d="M2.5 12h19" fill="none"/>',
+  bus: '<rect x="5" y="3.5" width="14" height="14" rx="2.5" fill="none"/><path d="M5 11h14M8 20.5v-3M16 20.5v-3" fill="none"/>',
   stairs: '<path d="M5 19h4v-4h4v-4h4V7h3" fill="none"/>',
   lift: '<rect x="6" y="4" width="12" height="16" rx="2" fill="none"/><path d="M9.5 10l2.5-2.5 2.5 2.5M9.5 14l2.5 2.5 2.5-2.5" fill="none"/>',
   accident: '<path d="M12 4.5l8.5 15h-17z" fill="none"/><path d="M12 10v4M12 16.8v.2"/>',

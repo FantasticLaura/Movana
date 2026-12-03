@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useApp, type Data } from "@/App";
 import MapView, { type MapPin, type MapRoute } from "@/MapView";
-import { pointAlongLine, distM } from "@/lib/geo";
+import { pointAlongLine, distM, bearingDeg } from "@/lib/geo";
+import { computeFollowedForwardReroute } from "@/lib/routeScoring";
+import { routeForward } from "@/lib/router";
 import {
   formatClock,
   formatDistance,
@@ -19,8 +21,10 @@ import {
 import { fallbackInterpretFeedback, fallbackInterpretReport } from "@/lib/interpret";
 import { getEffectiveWeights, mergeOrCreateReport, getCategoryMeta } from "@/lib/communityIntelligence";
 import type { CommunityReport, PreferenceSuggestion } from "@/types/community";
-import type { LngLat } from "@/types/safestride";
+import type { ActiveGuidance, LngLat, ProfilePrefs, RouteVariant } from "@/types/safestride";
+import type { NeedFlags, RouteChoice } from "@/lib/movana";
 import type { HavenLayer, Layers, PlacePoint } from "@/store";
+import { TagPicker } from "@/screens/Group";
 import { C, FONT, Icon, Sheet, TILES, chip, inputStyle, outlineBtn, primaryBtn, type TileId } from "@/ui";
 
 export type MovanaReport = CommunityReport & { movanaType?: TileId };
@@ -64,6 +68,7 @@ export default function NavigateScreen() {
   const [finishedInfo, setFinishedInfo] = useState<ScoredVariant | null>(null);
   const [longPress, setLongPress] = useState<LngLat | null>(null);
   const [reportDraft, setReportDraft] = useState("");
+  const [guidance, setGuidance] = useState<{ g: ActiveGuidance; path: RouteVariant | null } | null>(null);
   const anim = useRef<number>();
   const watchId = useRef<number>();
 
@@ -80,14 +85,16 @@ export default function NavigateScreen() {
       out.push({ id: "pick", coords: choice.pick.route.coordinates, color: ROUTE_COLORS.pick, primary: true });
       return out;
     }
-    return [{ id: "sel", coords: selected.route.coordinates, color: C.blue, primary: true }];
-  }, [choice, selected, navSheet]);
+    if (guidance) return [];
+    // Fastest vs safest: both drawn, the chosen one in Movana blue (tap a line to choose it)
+    return choice.all.map((v) => ({ id: v.key, coords: v.route.coordinates, color: v === selected ? C.blue : ROUTE_COLORS.notRec, primary: v === selected }));
+  }, [choice, selected, navSheet, guidance]);
 
   const pins: MapPin[] = useMemo(() => {
     if (!data) return [];
     const out: MapPin[] = [];
     const near = new Set<string>();
-    if (selected && state.layers.routeAlerts) {
+    if (selected && state.layers.routeAlerts && !guidance) {
       selected.analysis.callouts
         .filter((c) => c.kind !== "steps" || app.prefs.stepFree)
         .slice(0, 3)
@@ -104,7 +111,7 @@ export default function NavigateScreen() {
       out.push({ id: r.id, coords: r.coordinates, kind: k, small: true, title: `${reportLabel(r)} · ${r.streetName}`, detail: r.description });
     }
     return out;
-  }, [data, selected, state.reports, state.layers, app.prefs.stepFree]);
+  }, [data, selected, state.reports, state.layers, app.prefs.stepFree, guidance]);
 
   const fitKey = `${trip.from?.name}|${trip.to?.name}|${trip.variants.length}|${trip.status}|${navSheet === "needs"}`;
 
@@ -159,17 +166,25 @@ export default function NavigateScreen() {
     anim.current = requestAnimationFrame(step);
   };
 
+  const [saving, setSaving] = useState(false);
   const save = () => {
     if (!trip.to || !originPoint) return;
+    setSaving(true);
+  };
+  const doSave = (tags: string[], groups: string[]) => {
+    if (!trip.to || !originPoint) return;
     const from: PlacePoint = trip.from ?? { name: "My location", coords: originPoint };
+    const id = `r${Date.now()}`;
     update((s) => ({
       ...s,
       savedRoutes: [
-        { id: `r${Date.now()}`, from, to: trip.to!, createdAt: Date.now(), kind: "saved", variants: trip.variants },
+        { id, from, to: trip.to!, createdAt: Date.now(), kind: "saved", variants: trip.variants, tags, groups },
         ...s.savedRoutes.filter((r) => !(r.from.name === from.name && r.to.name === trip.to!.name)),
       ],
+      messages: [...s.messages, ...groups.map((g, i) => ({ id: `msg${Date.now()}${i}`, groupId: g, channel: "chat" as const, text: `Shared a route: ${from.name} → ${trip.to!.name}`, at: Date.now(), routeId: id }))],
     }));
-    toast("Route saved to Routes");
+    setSaving(false);
+    toast(groups.length ? `Route saved and shared with ${groups.length} group${groups.length === 1 ? "" : "s"}` : "Route saved to Routes");
   };
 
   const shareLive = async () => {
@@ -197,6 +212,34 @@ export default function NavigateScreen() {
     }
   };
 
+  /* "I feel followed" (CamZen): forward-only reroute to the nearest open Safe Haven or bright main road */
+  const feelFollowed = async () => {
+    if (!data) return;
+    const live = app.location && inCamden(app.location) ? app.location : null;
+    const coords = selected?.route.coordinates;
+    const origin: LngLat | null = gpsWalker ?? walker ?? live ?? coords?.[0] ?? originPoint;
+    if (!origin) {
+      toast("Choose a start point or allow location first");
+      return;
+    }
+    // Heading: along the route from where you are, else towards the destination
+    let bearing = 0;
+    if (coords && coords.length > 1) {
+      let i = 0;
+      let best = Infinity;
+      coords.forEach((c, k) => {
+        const d = distM(c, origin);
+        if (d < best) (best = d), (i = k);
+      });
+      bearing = bearingDeg(coords[Math.min(i, coords.length - 2)]!, coords[Math.min(coords.length - 1, i + 3)]!);
+    } else if (trip.to) bearing = bearingDeg(origin, trip.to.coords);
+    const g = computeFollowedForwardReroute(origin, bearing, data.datasets, data.spatial, now);
+    const target = g.coordinates[g.coordinates.length - 1] ?? origin;
+    const path = app.graph ? routeForward(app.graph, origin, target, bearing) : null;
+    setGuidance({ g, path });
+    setNavSheet(null);
+  };
+
   const toggleNeed = (id: string) => {
     update((s) => ({ ...s, activeNeeds: s.activeNeeds.includes(id) ? s.activeNeeds.filter((x) => x !== id) : [...s.activeNeeds, id] }));
     setNavSheet("needs");
@@ -215,6 +258,8 @@ export default function NavigateScreen() {
         origin={originPoint}
         dest={trip.to?.coords ?? null}
         walker={walker}
+        guidance={guidance ? (guidance.path?.coordinates ?? guidance.g.coordinates) : null}
+        onRouteClick={(id) => app.selectVariant(id)}
         pins={pins}
         fitKey={fitKey}
         padding={navSheet === "needs" ? { top: 120, bottom: 600 } : { top: 230, bottom: 420 }}
@@ -261,6 +306,13 @@ export default function NavigateScreen() {
             <Icon name="layers" size={22} />
             Layers
           </button>
+          <button onClick={feelFollowed} style={{ position: "absolute", left: 16, top: 352, height: 44, padding: "0 16px", border: `2px solid ${C.terracotta}`, borderRadius: 22, background: "#fff", color: C.terracotta, font: `800 13px ${FONT}`, display: "flex", alignItems: "center", gap: 8, boxShadow: "0 2px 10px rgba(24,48,42,.2)", zIndex: 20, cursor: "pointer" }}>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M8.2 2.5h7.6l5.7 5.7v7.6l-5.7 5.7H8.2l-5.7-5.7V8.2z" />
+              <path d="M12 7.5v5.5M12 16.5v.2" />
+            </svg>
+            I feel followed
+          </button>
           <button onClick={shareLive} aria-pressed={state.sharingLive} style={{ position: "absolute", left: 16, top: 406, height: 44, padding: "0 16px", border: 0, borderRadius: 22, background: "#fff", color: C.blueDeep, font: `800 13px ${FONT}`, display: "flex", alignItems: "center", gap: 8, boxShadow: "0 2px 10px rgba(24,48,42,.2)", zIndex: 20, cursor: "pointer" }}>
             <span style={{ width: 10, height: 10, borderRadius: 5, background: state.sharingLive ? C.green : "#9DB0A6" }} />
             {state.sharingLive ? `Sharing live${sharingContacts ? ` · ${sharingContacts} contact${sharingContacts === 1 ? "" : "s"}` : ""}` : "Share live location"}
@@ -269,7 +321,18 @@ export default function NavigateScreen() {
       )}
 
       {/* Route summary sheet (Navigate design) */}
-      {(navSheet === null || navSheet === "search") && <RouteSheet navigating={navigating} walkT={walkT} onStart={start} onSave={save} onOpenNeeds={() => setNavSheet("needs")} />}
+      {saving && trip.to && <SaveRouteSheet title={`${trip.from?.name ?? "My location"} → ${trip.to.name}`} onClose={() => setSaving(false)} onSave={doSave} />}
+      {(navSheet === null || navSheet === "search") && !guidance && <RouteSheet navigating={navigating} walkT={walkT} onStart={start} onSave={save} onOpenNeeds={() => setNavSheet("needs")} />}
+      {(navSheet === null || navSheet === "search") && guidance && (
+        <GuidanceCard
+          g={guidance.g}
+          path={guidance.path}
+          onExit={() => setGuidance(null)}
+          onShare={shareLive}
+          sharing={state.sharingLive}
+          onAlert={() => setNavSheet("help")}
+        />
+      )}
 
       {navSheet === "search" && <SearchPanel onClose={() => setNavSheet(null)} />}
       {navSheet === "needs" && <NeedsSheet />}
@@ -285,7 +348,14 @@ export default function NavigateScreen() {
           }}
         />
       )}
-      {navSheet === "help" && data && <HelpSheet data={data} at={walker ?? (app.location && inCamden(app.location) ? app.location : null) ?? originPoint} onClose={() => setNavSheet(null)} />}
+      {navSheet === "help" && data && (
+        <HelpSheet
+          data={data}
+          at={walker ?? (app.location && inCamden(app.location) ? app.location : null) ?? guidance?.path?.coordinates[0] ?? originPoint}
+          followed={Boolean(guidance)}
+          onClose={() => setNavSheet(null)}
+        />
+      )}
       {navSheet === "feedback" && finishedInfo && (
         <FeedbackSheet
           v={finishedInfo}
@@ -338,47 +408,170 @@ function roundBtn(top: number, bg: string = C.forest): React.CSSProperties {
 /* ------------------------------------------------------------------ */
 
 function RouteSheet({ navigating, walkT, onStart, onSave, onOpenNeeds }: { navigating: boolean; walkT: number | null; onStart: () => void; onSave: () => void; onOpenNeeds: () => void }) {
-  const { trip, selected, choice, state, flags, now } = useApp();
+  const { trip, selected, choice, state, flags, prefs, now, selectVariant } = useApp();
+  const [expanded, setExpanded] = useState(false);
+  const drag = useRef<{ y: number; moved: boolean } | null>(null);
   const notes = useMemo(() => (choice && selected ? routeNotes(choice.all, selected) : []), [choice, selected]);
-  const sheet: React.CSSProperties = { position: "absolute", left: 0, right: 0, top: 456, bottom: 76, background: "#fff", borderRadius: "28px 28px 0 0", padding: "10px 20px 16px", boxSizing: "border-box", display: "flex", flexDirection: "column", gap: 12, boxShadow: "0 -6px 20px rgba(24,48,42,.12)", zIndex: 25 };
-  const handle = <div style={{ alignSelf: "center", width: 44, height: 5, borderRadius: 3, background: C.chipLine }} />;
-  if (trip.status === "loading" || trip.status === "idle" || trip.status === "error" || !selected) {
+  const sheet: React.CSSProperties = {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 76,
+    ...(expanded ? { top: 110 } : { height: "min(312px, calc(100% - 200px))" }),
+    background: "#fff",
+    borderRadius: "28px 28px 0 0",
+    padding: "10px 20px 16px",
+    boxSizing: "border-box",
+    display: "flex",
+    flexDirection: "column",
+    gap: 12,
+    boxShadow: "0 -6px 20px rgba(24,48,42,.12)",
+    zIndex: 25,
+    transition: "top .25s ease, height .25s ease",
+  };
+  // Drag the handle up to expand, down to collapse; tap toggles
+  const handle = (
+    <button
+      aria-label={expanded ? "Show less route info" : "Show all route info"}
+      aria-expanded={expanded}
+      onPointerDown={(e) => {
+        drag.current = { y: e.clientY, moved: false };
+        (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+      }}
+      onPointerMove={(e) => {
+        const d = drag.current;
+        if (!d) return;
+        const dy = e.clientY - d.y;
+        if (dy < -30 && !expanded) (setExpanded(true), (d.moved = true), (d.y = e.clientY));
+        if (dy > 30 && expanded) (setExpanded(false), (d.moved = true), (d.y = e.clientY));
+      }}
+      onPointerUp={() => {
+        if (drag.current && !drag.current.moved) setExpanded((x) => !x);
+        drag.current = null;
+      }}
+      style={{ alignSelf: "stretch", height: 22, margin: "-10px -20px -6px", border: 0, background: "none", cursor: "grab", display: "flex", justifyContent: "center", alignItems: "center", touchAction: "none", flex: "none" }}
+    >
+      <span style={{ width: 44, height: 5, borderRadius: 3, background: C.chipLine }} />
+    </button>
+  );
+  if (trip.status === "loading" || trip.status === "idle" || trip.status === "error" || !selected || !choice) {
     return (
-      <div style={sheet}>
-        {handle}
+      <div style={{ ...sheet, top: undefined, height: "min(312px, calc(100% - 200px))" }}>
+        <div style={{ alignSelf: "center", width: 44, height: 5, borderRadius: 3, background: C.chipLine }} />
         <span style={{ fontSize: 20, fontWeight: 800, color: trip.status === "error" ? C.terracotta : C.green }}>
           {trip.status === "loading" ? "Finding your route…" : trip.status === "error" ? "No route yet" : "Where to?"}
         </span>
         <span style={{ fontSize: 14, fontWeight: 700, color: C.muted }}>
-          {trip.status === "error" ? trip.error : trip.status === "loading" ? "Comparing the fastest and safer options with Camden lighting, crime, steps and Safe Havens." : "Search any place in Camden, or long-press the map."}
+          {trip.status === "error" ? trip.error : trip.status === "loading" ? "Loading Camden's path network…" : "Search any place in Camden, or long-press the map."}
         </span>
       </div>
     );
   }
   const remaining = walkT !== null ? Math.max(1, Math.round(selected.analysis.durationMin * (1 - walkT))) : selected.analysis.durationMin;
   const arrive = new Date(now.getTime() + remaining * 60_000);
+  const fastestV = choice.fastest;
+  const safestV = choice.all.find((v) => v.key === "safest") ?? null;
+  const both = !safestV;
+  const extraMin = Math.round((selected.route.durationS - fastestV.route.durationS) / 60);
+  const switchChip = (v: ScoredVariant, label: string) => (
+    <button
+      key={v.key}
+      aria-pressed={v === selected}
+      onClick={() => selectVariant(v.key)}
+      style={{ ...chip(v === selected, v.key === "safest" ? "green" : "blue"), height: 36, fontSize: 13, boxShadow: "none", flex: 1, justifyContent: "center", padding: "0 10px" }}
+    >
+      {label} · {v.analysis.durationMin} min
+    </button>
+  );
   return (
     <div style={sheet}>
       {handle}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+      <div style={{ display: "flex", gap: 8, flex: "none" }}>
+        {both ? (
+          <span style={{ ...chip(true, "green"), height: 36, fontSize: 13, boxShadow: "none", flex: 1, justifyContent: "center", display: "inline-flex", alignItems: "center" }}>Fastest and safest for you · {fastestV.analysis.durationMin} min</span>
+        ) : (
+          [switchChip(fastestV, "Fastest"), switchChip(safestV, "Safest for you")]
+        )}
+      </div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flex: "none" }}>
         <span style={{ fontSize: 32, fontWeight: 800, color: C.green }}>{remaining} min</span>
         <span style={{ fontSize: 15, fontWeight: 700, color: C.muted }}>
           {formatDistance(walkT !== null ? selected.route.distanceM * (1 - walkT) : selected.route.distanceM)} · arrive {formatClock(arrive)}
         </span>
       </div>
-      <button onClick={onOpenNeeds} style={{ border: 0, background: "none", padding: 0, textAlign: "left", fontSize: 14, fontWeight: 700, color: C.blueDeep, font: `700 14px ${FONT}`, cursor: "pointer" }}>
+      <button onClick={onOpenNeeds} style={{ border: 0, background: "none", padding: 0, textAlign: "left", fontSize: 14, fontWeight: 700, color: C.blueDeep, font: `700 14px ${FONT}`, cursor: "pointer", flex: "none" }}>
         {needsSummary(state.needs, state.activeNeeds, flags)}
-        {selected.failsNeeds && <span style={{ color: C.terracotta }}> · every route passes mapped steps</span>}
+        {selected.failsNeeds && <span style={{ color: C.terracotta }}> · {selected.failReason === "steps" ? "no step-free way found" : "uses a street you blocked"}</span>}
       </button>
-      {notes.slice(0, 2).map((n, i) => (
-        <div key={i} style={{ display: "flex", alignItems: "center", gap: 12, fontSize: 14, fontWeight: 700 }}>
-          <span style={{ flex: "none", width: 32, height: 32, borderRadius: 16, background: n.bg, display: "flex", alignItems: "center", justifyContent: "center" }}>
-            <Icon name={n.icon} size={20} color={n.fg} />
+      {!expanded &&
+        notes.slice(0, 1).map((n, i) => (
+          <div key={i} style={{ display: "flex", alignItems: "center", gap: 12, fontSize: 14, fontWeight: 700, flex: "none" }}>
+            <span style={{ flex: "none", width: 32, height: 32, borderRadius: 16, background: n.bg, display: "flex", alignItems: "center", justifyContent: "center" }}>
+              <Icon name={n.icon} size={20} color={n.fg} />
+            </span>
+            {n.text}
+          </div>
+        ))}
+      {!expanded && (
+        <button onClick={() => setExpanded(true)} style={{ border: 0, background: "none", padding: 0, textAlign: "left", font: `800 13px ${FONT}`, color: C.green, cursor: "pointer", flex: "none" }}>
+          See all route info ›
+        </button>
+      )}
+      {expanded && (
+        <div className="noscrollbar" style={{ flex: 1, minHeight: 0, overflowY: "auto", display: "flex", flexDirection: "column", gap: 14, margin: "0 -20px", padding: "0 20px" }}>
+          <Section title="Trip">
+            <InfoGrid
+              items={[
+                ["Arrive", formatClock(arrive)],
+                ["Duration", `${remaining} min`],
+                ["Distance", formatDistance(selected.route.distanceM)],
+                ["vs fastest", extraMin > 0 ? `+${extraMin} min` : "Fastest"],
+              ]}
+            />
+          </Section>
+          <Section title="How it matches your preferences">
+            {preferenceMatch(selected, choice, prefs, flags, state.needs, state.activeNeeds).map((r, i) => (
+              <div key={i} style={{ display: "flex", gap: 10, alignItems: "flex-start", fontSize: 14 }}>
+                <span aria-hidden="true" style={{ flex: "none", width: 24, height: 24, borderRadius: 12, marginTop: 1, background: r.ok === true ? C.paleGreen : r.ok === false ? "#FBE6DE" : C.land, color: r.ok === true ? C.green : r.ok === false ? C.terracotta : C.muted, display: "flex", alignItems: "center", justifyContent: "center", font: `800 13px ${FONT}` }}>
+                  {r.ok === true ? "✓" : r.ok === false ? "!" : "i"}
+                </span>
+                <span style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+                  <span style={{ fontWeight: 800, color: C.ink }}>{r.label}</span>
+                  <span style={{ fontWeight: 600, color: C.muted, fontSize: 13 }}>{r.value}</span>
+                </span>
+              </div>
+            ))}
+          </Section>
+          {notes.length > 0 && (
+            <Section title="On this route">
+              {notes.map((n, i) => (
+                <div key={i} style={{ display: "flex", alignItems: "center", gap: 12, fontSize: 14, fontWeight: 700 }}>
+                  <span style={{ flex: "none", width: 32, height: 32, borderRadius: 16, background: n.bg, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                    <Icon name={n.icon} size={20} color={n.fg} />
+                  </span>
+                  {n.text}
+                </div>
+              ))}
+            </Section>
+          )}
+          {selected.route.steps.length > 0 && (
+            <Section title="Directions">
+              <ol style={{ margin: 0, padding: 0, listStyle: "none", display: "flex", flexDirection: "column", gap: 0 }}>
+                {selected.route.steps.map((st, i) => (
+                  <li key={i} style={{ display: "flex", justifyContent: "space-between", gap: 10, padding: "9px 0", borderTop: i ? `1px solid ${C.line}` : 0, fontSize: 14 }}>
+                    <span style={{ fontWeight: 700, color: C.ink }}>{capitalise(st.instruction)}</span>
+                    {st.distanceM > 0 && <span style={{ flex: "none", fontWeight: 700, color: C.muted }}>{formatDistance(st.distanceM)}</span>}
+                  </li>
+                ))}
+              </ol>
+            </Section>
+          )}
+          <span style={{ fontSize: 12, fontWeight: 600, color: C.muted, paddingBottom: 4 }}>
+            Routes use OpenStreetMap paths, Camden street lights, Met Police crime data, Safe Havens and community reports.
           </span>
-          {n.text}
         </div>
-      ))}
-      <div style={{ display: "flex", gap: 10 }}>
+      )}
+      <div style={{ display: "flex", gap: 10, flex: "none", marginTop: expanded ? 0 : "auto" }}>
         <button onClick={onStart} style={{ ...primaryBtn(navigating ? C.terracotta : C.green), flex: 2, fontSize: 17 }}>
           {navigating ? "Stop" : "Start"}
         </button>
@@ -386,6 +579,132 @@ function RouteSheet({ navigating, walkT, onStart, onSave, onOpenNeeds }: { navig
           Save
         </button>
       </div>
+    </div>
+  );
+}
+
+const capitalise = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
+
+function Section({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <h3 style={{ margin: 0, fontSize: 15, fontWeight: 800, color: C.forest }}>{title}</h3>
+      {children}
+    </section>
+  );
+}
+
+function InfoGrid({ items }: { items: [string, string][] }) {
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0,1fr))", gap: 6 }}>
+      {items.map(([k, v]) => (
+        <div key={k} style={{ background: C.paleGreen, borderRadius: 14, padding: "8px 6px", textAlign: "center", display: "flex", flexDirection: "column", gap: 2 }}>
+          <span style={{ fontSize: 15, fontWeight: 800, color: C.ink, whiteSpace: "nowrap" }}>{v}</span>
+          <span style={{ fontSize: 11, fontWeight: 700, color: C.muted }}>{k}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+interface MatchRow {
+  ok: boolean | null;
+  label: string;
+  value: string;
+}
+
+/** One row per active need / preference, with the real figure behind it. */
+function preferenceMatch(sel: ScoredVariant, choice: RouteChoice, prefs: ProfilePrefs, flags: NeedFlags, needs: { id: string; label: string }[], active: string[]): MatchRow[] {
+  const a = sel.analysis;
+  const m = sel.route.meta;
+  const rows: MatchRow[] = [];
+  const who = (ids: string[]) => active.map((id) => needs.find((n) => n.id === id)).filter((n) => n && ids.includes(n.id)).map((n) => n!.label);
+  if (prefs.stepFree) {
+    const label = `Step-free${who(["stroller", "broken-leg", "step-free"]).length ? ` (${who(["stroller", "broken-leg", "step-free"]).join(", ").toLowerCase()})` : ""}`;
+    if (m) rows.push({ ok: m.stepsM === 0, label, value: m.stepsM === 0 ? "No steps on this route (OpenStreetMap)" : `Uses about ${Math.round(m.stepsM)} m of steps: no step-free way found` });
+    else rows.push({ ok: !sel.hasSteps, label, value: sel.hasSteps ? "Passes close to mapped steps" : "No mapped steps nearby" });
+    if (m && m.roughM > 20) rows.push({ ok: false, label: "Surface", value: `${Math.round(m.roughM)} m of cobbles, gravel or unpaved surface` });
+  }
+  if (prefs.brightMainRoads || a.darkStretches > 0)
+    rows.push({ ok: a.wellLitPct >= 70, label: "Street lighting", value: `${a.wellLitPct}% well lit${a.darkStretches ? ` · ${a.darkStretches} poorly lit stretch${a.darkStretches === 1 ? "" : "es"}` : ""}` });
+  if (prefs.avoidCrime) {
+    const minCrime = Math.min(...choice.all.map((v) => v.analysis.crimeIncidents));
+    rows.push({ ok: a.crimeIncidents <= minCrime, label: "Crime hotspots", value: `${a.crimeIncidents} recorded incidents within 75 m (Met Police)${a.crimeIncidents <= minCrime && choice.all.length > 1 ? " · lowest of your options" : ""}` });
+    rows.push({ ok: a.phoneSnatches <= Math.min(...choice.all.map((v) => v.analysis.phoneSnatches)), label: "Phone snatches", value: `${a.phoneSnatches} thefts from the person nearby` });
+  }
+  if (prefs.avoidLoudRoads) {
+    const loud = a.segments.length ? Math.round((a.segments.filter((s) => s.noiseDb >= 70).length / a.segments.length) * 100) : 0;
+    rows.push({ ok: loud < 25, label: "Quiet streets", value: `${loud}% of the route on roads of 70 dB or more` });
+  }
+  if (flags.widePaths) {
+    const reports = sel.nearbyReports.filter((r) => /narrow|tight|width/i.test(r.description) || r.category === "blocked_pavement").length;
+    const parts = [];
+    if (m?.narrowM) parts.push(`${Math.round(m.narrowM)} m mapped narrower than 1.5 m`);
+    if (m?.wideM) parts.push(`${Math.round(m.wideM)} m mapped 2 m+ wide`);
+    if (reports) parts.push(`${reports} narrow-path report${reports === 1 ? "" : "s"}`);
+    rows.push({ ok: m?.narrowM || reports ? false : null, label: "Wide paths", value: parts.length ? parts.join(" · ") : "No width data on these streets yet: based on reports only" });
+  }
+  if (flags.lowSlope) {
+    const reports = sel.nearbyReports.filter((r) => /steep|slope|hill|incline/i.test(r.description)).length;
+    const parts = [];
+    if (m?.steepM) parts.push(`${Math.round(m.steepM)} m mapped as steep or sloped`);
+    if (reports) parts.push(`${reports} steep-path report${reports === 1 ? "" : "s"}`);
+    rows.push({ ok: m?.steepM || reports ? false : null, label: "Low slope", value: parts.length ? parts.join(" · ") : "No slope data on these streets yet: based on reports only" });
+  }
+  if (prefs.blockedStreets.length) {
+    const hit = sel.streets.filter((st) => prefs.blockedStreets.some((b) => b.toLowerCase() === st.toLowerCase()));
+    rows.push({ ok: hit.length === 0, label: "Streets you avoid", value: hit.length ? `Uses ${hit.join(", ")}` : "Avoided" });
+  }
+  rows.push({ ok: a.openHavensNearby > 0 ? true : null, label: "Safe Havens", value: a.openHavensNearby ? `${a.openHavensNearby} open now along the way` : "None open along the way right now" });
+  const w = getEffectiveWeights(prefs);
+  const extra = Math.round((sel.route.durationS - choice.fastest.route.durationS) / 60);
+  if (extra > 0) rows.push({ ok: extra <= w.maxDetourMin, label: "Extra time", value: `+${extra} min vs fastest · your limit ${w.maxDetourMin} min` });
+  rows.push({ ok: null, label: "Match score", value: `${sel.adjusted}/100 for your needs (CamZen safety score with reports)` });
+  return rows;
+}
+
+/* "I feel followed": CamZen's forward-only guidance, in Movana style */
+function GuidanceCard({ g, path, onExit, onShare, sharing, onAlert }: { g: ActiveGuidance; path: RouteVariant | null; onExit: () => void; onShare: () => void; sharing: boolean; onAlert: () => void }) {
+  const dist = path?.distanceM ?? g.distanceM;
+  const mins = Math.max(1, Math.round((path?.durationS ?? dist / 1.33) / 60));
+  return (
+    <div role="region" aria-label="Forward-only reroute" style={{ position: "absolute", left: 0, right: 0, bottom: 76, background: "#fff", borderRadius: "28px 28px 0 0", padding: "16px 20px", boxSizing: "border-box", display: "flex", flexDirection: "column", gap: 10, boxShadow: "0 -6px 20px rgba(24,48,42,.12)", zIndex: 25 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <span style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, fontWeight: 800, color: C.terracotta, letterSpacing: ".02em" }}>
+          <span style={{ width: 10, height: 10, borderRadius: 5, background: C.green, boxShadow: `0 0 0 4px ${C.paleGreen}` }} />
+          Forward-only reroute · No U-turns
+        </span>
+        <button onClick={onExit} aria-label="Exit guidance" style={{ height: 36, border: 0, background: "none", font: `800 14px ${FONT}`, color: C.blueDeep, cursor: "pointer" }}>
+          Exit
+        </button>
+      </div>
+      <span style={{ fontSize: 19, fontWeight: 800, color: C.forest, lineHeight: 1.25 }}>
+        {g.streetSummary}: well lit, {g.lightsAhead} street lights ahead
+      </span>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, background: C.paleGreen, borderRadius: 16, padding: "10px 14px" }}>
+        <span style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+          <span style={{ fontSize: 15, fontWeight: 800, color: C.green }}>→ {g.targetName}</span>
+          <span style={{ fontSize: 12, fontWeight: 600, color: C.muted }}>{g.address}</span>
+        </span>
+        <span style={{ flex: "none", textAlign: "right" }}>
+          <span style={{ display: "block", fontSize: 18, fontWeight: 800, color: C.ink }}>{formatDistance(dist)}</span>
+          <span style={{ fontSize: 12, fontWeight: 700, color: C.muted }}>~{mins} min walk</span>
+        </span>
+      </div>
+      <div style={{ display: "flex", gap: 8 }}>
+        <button onClick={onAlert} style={{ ...primaryBtn(C.terracotta, 48), flex: 2, fontSize: 15 }}>
+          Alert my circle
+        </button>
+        <button onClick={onShare} style={{ ...outlineBtn(48), flex: 1, fontSize: 14 }}>
+          {sharing ? "Sharing" : "Share live"}
+        </button>
+        {g.contactNumber && (
+          <a href={`tel:${g.contactNumber.replace(/\s+/g, "")}`} aria-label={`Call ${g.targetName}`} style={{ ...outlineBtn(48), flex: 1, fontSize: 14, display: "flex", alignItems: "center", justifyContent: "center", textDecoration: "none" }}>
+            Call
+          </a>
+        )}
+      </div>
+      {g.contactNumber && <span style={{ fontSize: 12, fontWeight: 600, color: C.muted }}>{g.targetName}: {g.contactNumber}</span>}
     </div>
   );
 }
@@ -412,7 +731,7 @@ function routeNotes(all: ScoredVariant[], sel: ScoredVariant): Note[] {
       notes.push({ icon: "stairs", bg: C.amber, fg: C.ink, text: `Stairs${st ? ` near ${st}` : ""}, avoided` });
     }
     if (o.analysis.phoneSnatches > sel.analysis.phoneSnatches + 20)
-      notes.push({ icon: "crime", bg: C.purple, fg: "#fff", text: `${o.analysis.phoneSnatches - sel.analysis.phoneSnatches} fewer phone-snatch reports than the fastest route` });
+      notes.push({ icon: "crime", bg: C.purple, fg: "#fff", text: `${o.analysis.phoneSnatches - sel.analysis.phoneSnatches} fewer phone-snatch reports than the ${o.key === "fastest" ? "fastest" : "safest-for-you"} route` });
   }
   for (const r of sel.nearbyReports as MovanaReport[])
     notes.push({ icon: TILEICON[reportKind(r)], bg: C.terracotta, fg: "#fff", text: `${reportLabel(r)} reported on ${r.streetName}` });
@@ -421,7 +740,11 @@ function routeNotes(all: ScoredVariant[], sel: ScoredVariant): Note[] {
   if (extra > 0) notes.push({ icon: "accident", bg: C.blue, fg: "#fff", text: `Safer for your needs, adds ${extra} min` });
   if (sel.analysis.darkStretches > 0) notes.push({ icon: "lighting", bg: C.blueDeep, fg: "#fff", text: `${sel.analysis.darkStretches} poorly lit stretch${sel.analysis.darkStretches === 1 ? "" : "es"} · ${sel.analysis.wellLitPct}% well lit` });
   if (sel.analysis.openHavensNearby > 0) notes.push({ icon: "haven", bg: C.green, fg: "#fff", text: `${sel.analysis.openHavensNearby} Safe Haven${sel.analysis.openHavensNearby === 1 ? "" : "s"} open along the way` });
-  if (sel.hasSteps) notes.unshift({ icon: "stairs", bg: C.amber, fg: C.ink, text: `${sel.analysis.segments.filter((s) => s.hasSteps).length} sections pass close to mapped steps` });
+  if (sel.hasSteps) {
+    const stepsM = sel.route.meta?.stepsM;
+    const n = sel.analysis.segments.filter((s) => s.hasSteps).length;
+    notes.unshift({ icon: "stairs", bg: C.amber, fg: C.ink, text: stepsM !== undefined ? `Uses about ${Math.max(1, Math.round(stepsM))} m of steps` : `${n} section${n === 1 ? "" : "s"} pass${n === 1 ? "es" : ""} close to mapped steps` });
+  }
   if (notes.length === 0) notes.push({ icon: "lighting", bg: C.green, fg: "#fff", text: `${sel.analysis.wellLitPct}% well lit, no reported issues` });
   return notes;
 }
@@ -729,11 +1052,11 @@ function ReportSheet({ data, at, onClose, initialText }: { data: Data; at: LngLa
 /* Ask for help                                                        */
 /* ------------------------------------------------------------------ */
 
-function HelpSheet({ data, at, onClose }: { data: Data; at: LngLat | null; onClose: () => void }) {
+function HelpSheet({ data, at, onClose, followed = false }: { data: Data; at: LngLat | null; onClose: () => void; followed?: boolean }) {
   const app = useApp();
   const { state, update, trip, now } = app;
   const street = at ? nearestStreet(at, data.spatial) : "my location";
-  const [msg, setMsg] = useState(state.helpMessage.replace("{place}", street));
+  const [msg, setMsg] = useState(followed ? `I feel followed near ${street}. I'm heading to a safe place, please check on me.` : state.helpMessage.replace("{place}", street));
   const haven = useMemo(() => (at ? nearestOpenHaven(at, data.datasets, data.spatial, now) : null), [at, data, now]);
 
   const send = async () => {
@@ -831,7 +1154,7 @@ function LayersSheet({ onClose }: { onClose: () => void }) {
     </button>
   );
   return (
-    <Sheet top={330} label="Map layers" onClose={onClose}>
+    <Sheet top={250} label="Map layers" onClose={onClose}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <span style={{ fontSize: 22, fontWeight: 800, color: C.forest }}>Show on map</span>
         <button onClick={onClose} style={{ height: 44, border: 0, background: "none", color: C.blueDeep, font: `800 15px ${FONT}`, cursor: "pointer" }}>
@@ -853,6 +1176,11 @@ function LayersSheet({ onClose }: { onClose: () => void }) {
         {t("loudRoads", "Loud roads", "noise")}
         {t("bikeTheft", "Bike theft", "bike")}
       </div>
+      <span style={sectionTitle}>Public transport</span>
+      <div style={chipWrap}>
+        {t("tubeRail", "Tube & rail stations", "tube")}
+        {t("busStops", "Bus stops", "bus")}
+      </div>
       <span style={sectionTitle}>Accessibility · data + reports</span>
       <div style={chipWrap}>
         {t("steps", "Stairs", "stairs")}
@@ -864,7 +1192,7 @@ function LayersSheet({ onClose }: { onClose: () => void }) {
         {t("rOther", "Other reports", "other")}
       </div>
       <span style={{ fontSize: 12, fontWeight: 600, color: C.muted }}>
-        Sources: Camden Open Data (street lights), Metropolitan Police (crime), OpenStreetMap (steps, map), Camden Safe Havens, and reports from Movana users.
+        Sources: Camden Open Data (street lights), Metropolitan Police (crime), OpenStreetMap contributors (map, paths, steps, stations, bus stops), Camden Safe Havens, and reports from Movana users.
       </span>
     </Sheet>
   );
@@ -1012,6 +1340,45 @@ function FeedbackSheet({ v, onDone }: { v: ScoredVariant; onDone: (reportIssue: 
           )}
         </>
       )}
+    </Sheet>
+  );
+}
+
+/* Save a route with need tags, and optionally share it with your communities */
+export function SaveRouteSheet({ title, onClose, onSave, action = "Save route" }: { title: string; onClose: () => void; onSave: (tags: string[], groups: string[]) => void; action?: string }) {
+  const { state } = useApp();
+  const [tags, setTags] = useState<string[]>([]);
+  const [groups, setGroups] = useState<string[]>([]);
+  const joined = state.groups.filter((g) => g.joined);
+  return (
+    <Sheet top={160} label={action} onClose={onClose} style={{ zIndex: 51 }}>
+      <span style={{ fontSize: 22, fontWeight: 800, color: C.forest }}>{action}</span>
+      <span style={{ fontSize: 15, fontWeight: 800, color: C.ink }}>{title}</span>
+      <span style={{ fontSize: 13, fontWeight: 800, color: C.muted }}>Tags</span>
+      <TagPicker value={tags} onChange={setTags} />
+      {joined.length > 0 && (
+        <>
+          <span style={{ fontSize: 13, fontWeight: 800, color: C.muted }}>Share with your communities</span>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, flex: "none" }}>
+            {joined.map((g) => {
+              const on = groups.includes(g.id);
+              return (
+                <button
+                  key={g.id}
+                  aria-pressed={on}
+                  onClick={() => setGroups(on ? groups.filter((x) => x !== g.id) : [...groups, g.id])}
+                  style={{ height: 36, padding: "0 12px", borderRadius: 18, border: `1.5px solid ${on ? C.blue : C.chipLine}`, background: on ? C.blue : "#fff", color: on ? "#fff" : C.blueDeep, font: `800 12px ${FONT}`, cursor: "pointer" }}
+                >
+                  {g.name}
+                </button>
+              );
+            })}
+          </div>
+        </>
+      )}
+      <button onClick={() => onSave(tags, groups)} style={{ ...primaryBtn(C.green, 52), marginTop: "auto" }}>
+        {action}
+      </button>
     </Sheet>
   );
 }

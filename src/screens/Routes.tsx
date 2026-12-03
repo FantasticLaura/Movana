@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { useApp } from "@/App";
 import { DEMO_JOURNEYS } from "@/data/journeys";
-import { chooseRoutes, formatDistance, inCamden, localSearch, osmSearch, routeKey, scoreVariants, type PlaceResult } from "@/lib/movana";
+import { formatDistance, inCamden, localSearch, osmSearch, routeKey, type PlaceResult } from "@/lib/movana";
+import { routeChoiceFor } from "@/lib/pick";
+import { TagPicker } from "@/screens/Group";
 import type { PlacePoint } from "@/store";
 import type { RouteVariant } from "@/types/safestride";
 import { C, FONT, Sheet, chip, inputStyle, primaryBtn } from "@/ui";
@@ -9,6 +11,7 @@ import { C, FONT, Sheet, chip, inputStyle, primaryBtn } from "@/ui";
 interface Item {
   id: string;
   tag: string;
+  tags: string[];
   from: PlacePoint;
   to: PlacePoint;
   variants: RouteVariant[];
@@ -16,17 +19,17 @@ interface Item {
 
 export default function RoutesScreen() {
   const app = useApp();
-  const { data, state, update, prefs, flags, now } = app;
+  const { data, state, update } = app;
   const [q, setQ] = useState("");
   const [creating, setCreating] = useState(false);
 
   const items: Item[] = useMemo(() => {
     const saved: Item[] = state.savedRoutes
-      .filter((r) => r.variants?.length)
-      .map((r) => ({ id: r.id, tag: r.kind === "created" ? "MY ROUTE" : "SAVED ROUTE", from: r.from, to: r.to, variants: r.variants! }));
+      .map((r) => ({ id: r.id, tag: r.kind === "created" ? "MY ROUTE" : "SAVED ROUTE", tags: r.tags ?? [], from: r.from, to: r.to, variants: r.variants ?? [] }));
     const camden: Item[] = DEMO_JOURNEYS.map((j) => ({
       id: j.id,
       tag: "CAMDEN ROUTE",
+      tags: [],
       from: { name: j.from.shortName, coords: j.from.coords },
       to: { name: j.to.shortName, coords: j.to.coords },
       variants: [j.fastest, j.safest],
@@ -34,16 +37,18 @@ export default function RoutesScreen() {
     return [...saved, ...camden];
   }, [state.savedRoutes]);
 
+  // Each route is re-planned on the Camden path network with your current preferences
   const scoredItems = useMemo(() => {
     if (!data) return [];
-    return items.map((it) => {
-      const s = scoreVariants(it.variants, data.datasets, data.spatial, prefs, flags, state.reports, state.streetFlags, now);
-      const ch = chooseRoutes(s);
+    return items.flatMap((it) => {
+      const ch = routeChoiceFor(app, it.from.coords, it.to.coords, it.variants);
+      if (!ch) return [];
       const ratings = state.finished.filter((f) => f.key === routeKey(it.from.name, it.to.name));
       const avg = ratings.length ? ratings.reduce((a, b) => a + b.rating, 0) / ratings.length : null;
-      return { it, pick: ch.pick, avg, nRatings: ratings.length };
+      return [{ it, pick: ch.pick, avg, nRatings: ratings.length }];
     });
-  }, [items, data, prefs, flags, state.reports, state.streetFlags, state.finished, now]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [items, data, app.graph, app.planCtx, app.prefs, app.flags, state.finished]);
 
   const filtered = scoredItems
     .filter(({ it }) => !q.trim() || `${it.from.name} ${it.to.name}`.toLowerCase().includes(q.trim().toLowerCase()))
@@ -54,7 +59,7 @@ export default function RoutesScreen() {
 
   const toggle = (id: string) => update((s) => ({ ...s, activeNeeds: s.activeNeeds.includes(id) ? s.activeNeeds.filter((x) => x !== id) : [...s.activeNeeds, id] }));
   const open = (it: Item) => {
-    app.setTrip(it.from, it.to, it.variants);
+    app.setTrip(it.from, it.to, it.variants.length ? it.variants : undefined);
     app.go("navigate");
   };
   const goTo = (p: PlaceResult) => {
@@ -135,7 +140,8 @@ export default function RoutesScreen() {
           {!data && <span style={{ fontWeight: 700, color: C.muted }}>Loading Camden data…</span>}
           {filtered.map(({ it, pick, avg, nRatings }) => {
             const best = it.id === bestId;
-            const feature = pick.hasSteps ? "near mapped steps" : `${pick.analysis.wellLitPct}% well lit`;
+            const feature = (pick.route.meta ? pick.route.meta.stepsM > 0 : pick.hasSteps) ? "has steps" : `${pick.analysis.wellLitPct}% well lit`;
+            const groupNames = (state.savedRoutes.find((r) => r.id === it.id)?.groups ?? []).map((gid) => state.groups.find((g) => g.id === gid)?.name).filter(Boolean) as string[];
             return (
               <button
                 key={it.id}
@@ -161,6 +167,20 @@ export default function RoutesScreen() {
                 <span style={{ fontSize: 14, fontWeight: 600, color: C.muted }}>
                   {pick.analysis.durationMin} min · {formatDistance(pick.route.distanceM)} · {feature} · {avg !== null ? `${avg.toFixed(1)} rating (${nRatings})` : "No ratings yet"}
                 </span>
+                {(it.tags.length > 0 || groupNames.length > 0) && (
+                  <span style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                    {it.tags.map((t) => (
+                      <span key={t} style={{ background: C.paleGreen, color: C.green, borderRadius: 10, padding: "2px 8px", font: `800 11px ${FONT}` }}>
+                        {t}
+                      </span>
+                    ))}
+                    {groupNames.map((n) => (
+                      <span key={n} style={{ background: C.paleBlue, color: C.blueDeep, borderRadius: 10, padding: "2px 8px", font: `800 11px ${FONT}` }}>
+                        {n}
+                      </span>
+                    ))}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -247,6 +267,9 @@ function CreateRouteSheet({ onClose }: { onClose: () => void }) {
   const app = useApp();
   const [from, setFrom] = useState<PlacePoint | null>(null);
   const [to, setTo] = useState<PlacePoint | null>(null);
+  const [tags, setTags] = useState<string[]>([]);
+  const [groups, setGroups] = useState<string[]>([]);
+  const joined = app.state.groups.filter((g) => g.joined);
   const create = async () => {
     if (!to) {
       app.toast("Choose where the route goes");
@@ -261,7 +284,12 @@ function CreateRouteSheet({ onClose }: { onClose: () => void }) {
       }
       start = { name: "My location", coords: c };
     }
-    app.update((s) => ({ ...s, savedRoutes: [{ id: `r${Date.now()}`, from: start!, to, createdAt: Date.now(), kind: "created" }, ...s.savedRoutes] }));
+    const id = `r${Date.now()}`;
+    app.update((s) => ({
+      ...s,
+      savedRoutes: [{ id, from: start!, to, createdAt: Date.now(), kind: "created", tags, groups }, ...s.savedRoutes],
+      messages: [...s.messages, ...groups.map((g, i) => ({ id: `msg${Date.now()}${i}`, groupId: g, channel: "chat" as const, text: `Shared a route: ${start!.name} → ${to.name}`, at: Date.now(), routeId: id }))],
+    }));
     app.setTrip(from, to);
     app.go("navigate");
   };
@@ -270,6 +298,28 @@ function CreateRouteSheet({ onClose }: { onClose: () => void }) {
       <span style={{ fontSize: 24, fontWeight: 800, color: C.forest }}>Create my own route</span>
       <PlaceField label="From" value={from} onPick={setFrom} />
       <PlaceField label="To" value={to} onPick={setTo} />
+      <span style={{ fontSize: 13, fontWeight: 800, color: C.muted }}>Tags</span>
+      <TagPicker value={tags} onChange={setTags} />
+      {joined.length > 0 && (
+        <>
+          <span style={{ fontSize: 13, fontWeight: 800, color: C.muted }}>Share with your communities</span>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, flex: "none" }}>
+            {joined.map((g) => {
+              const on = groups.includes(g.id);
+              return (
+                <button
+                  key={g.id}
+                  aria-pressed={on}
+                  onClick={() => setGroups(on ? groups.filter((x) => x !== g.id) : [...groups, g.id])}
+                  style={{ height: 36, padding: "0 12px", borderRadius: 18, border: `1.5px solid ${on ? C.blue : C.chipLine}`, background: on ? C.blue : "#fff", color: on ? "#fff" : C.blueDeep, font: `800 12px ${FONT}`, cursor: "pointer" }}
+                >
+                  {g.name}
+                </button>
+              );
+            })}
+          </div>
+        </>
+      )}
       <button onClick={create} style={{ ...primaryBtn(C.blue, 52) }}>
         Plan and save route
       </button>

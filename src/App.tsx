@@ -7,8 +7,9 @@ import {
   buildStreetIndex,
   chooseRoutes,
   inCamden,
+  cachedVariants,
   needFlags,
-  planVariants,
+  planRoutes,
   scoreVariants,
   type NeedFlags,
   type RouteChoice,
@@ -16,6 +17,7 @@ import {
   type StreetIndexEntry,
 } from "@/lib/movana";
 import { useAppState, type AppState, type PlacePoint, type Update } from "@/store";
+import { loadWalkGraph, type CostContext, type WalkGraph } from "@/lib/router";
 import type { CamdenDatasets, LngLat, ProfilePrefs, RouteVariant } from "@/types/safestride";
 import { C, FONT, Toast } from "@/ui";
 import NavigateScreen from "@/screens/Navigate";
@@ -38,7 +40,14 @@ export interface Trip {
   status: "idle" | "loading" | "ready" | "error";
   error?: string;
   variants: RouteVariant[];
-  source?: "osrm" | "cached";
+  source?: "graph" | "cached";
+  selectedKey: string | null;
+}
+
+interface TripInput {
+  from: PlacePoint | null;
+  to: PlacePoint | null;
+  fallback?: RouteVariant[];
   selectedKey: string | null;
 }
 
@@ -53,6 +62,8 @@ interface Ctx {
   requestLocation: () => Promise<LngLat | null>;
   trip: Trip;
   setTrip: (from: PlacePoint | null, to: PlacePoint | null, variants?: RouteVariant[]) => void;
+  graph: WalkGraph | null;
+  planCtx: CostContext;
   selectVariant: (key: string) => void;
   scored: ScoredVariant[];
   choice: RouteChoice | null;
@@ -82,20 +93,22 @@ export default function App() {
   const [screen, setScreen] = useState<Screen>("navigate");
   const [navSheet, setNavSheet] = useState<NavSheet>(null);
   const [now, setNow] = useState(() => new Date());
-  const [trip, setTripState] = useState<Trip>({
+  const [tripIn, setTripIn] = useState<TripInput>({
     from: { name: firstJourney.from.shortName, coords: firstJourney.from.coords },
     to: { name: firstJourney.to.shortName, coords: firstJourney.to.coords },
-    status: "ready",
-    variants: [firstJourney.fastest, firstJourney.safest],
-    source: "cached",
+    fallback: [firstJourney.fastest, firstJourney.safest],
     selectedKey: null,
   });
-  const planAbort = useRef<AbortController | null>(null);
+  const [graph, setGraph] = useState<WalkGraph | null>(null);
+  const [graphError, setGraphError] = useState(false);
 
   useEffect(() => {
     loadCamdenData()
       .then(({ datasets, spatial }) => setData({ datasets, spatial, streets: buildStreetIndex(datasets) }))
       .catch((e: Error) => setDataError(e.message));
+    loadWalkGraph()
+      .then(setGraph)
+      .catch(() => setGraphError(true));
     const t = window.setInterval(() => setNow(new Date()), 60_000);
     return () => window.clearInterval(t);
   }, []);
@@ -123,47 +136,39 @@ export default function App() {
     [],
   );
 
-  const originPoint = trip.from ? trip.from.coords : location && inCamden(location) ? location : null;
+  const originPoint = tripIn.from ? tripIn.from.coords : location && inCamden(location) ? location : null;
 
-  const setTrip = useCallback(
-    (from: PlacePoint | null, to: PlacePoint | null, variants?: RouteVariant[]) => {
-      planAbort.current?.abort();
-      if (variants && variants.length) {
-        setTripState({ from, to, status: "ready", variants, source: "cached", selectedKey: null });
-        return;
-      }
-      setTripState((t) => ({ ...t, from, to, status: to ? "loading" : "idle", variants: to ? t.variants : [], selectedKey: null, error: undefined }));
-      if (!to || !data) return;
-      const start = from?.coords ?? (location && inCamden(location) ? location : null);
-      if (!start) {
-        setTripState((t) => ({ ...t, status: "error", error: "Choose a start point in Camden (or allow location)" }));
-        return;
-      }
-      const ac = new AbortController();
-      planAbort.current = ac;
-      planVariants(start, to.coords, data.datasets, data.spatial, new Date(), ac.signal)
-        .then((r) => setTripState((t) => ({ ...t, status: "ready", variants: r.variants, source: r.source })))
-        .catch((e: Error) => {
-          if (e.name === "AbortError") return;
-          setTripState((t) => ({ ...t, status: "error", error: `Couldn't get a walking route (${e.message}). Check your connection.` }));
-        });
-    },
-    [data, location],
-  );
-
-  // A created route is saved before OSRM answers; store its variants once the trip has loaded
-  useEffect(() => {
-    if (trip.status !== "ready" || !trip.to || !trip.variants.length) return;
-    const fromName = trip.from?.name ?? "My location";
-    if (!state.savedRoutes.some((r) => !r.variants && r.to.name === trip.to!.name && r.from.name === fromName)) return;
-    update((s) => ({
-      ...s,
-      savedRoutes: s.savedRoutes.map((r) => (!r.variants && r.to.name === trip.to!.name && r.from.name === fromName ? { ...r, variants: trip.variants } : r)),
-    }));
-  }, [trip, state.savedRoutes, update]);
+  const setTrip = useCallback((from: PlacePoint | null, to: PlacePoint | null, variants?: RouteVariant[]) => {
+    setTripIn({ from, to, fallback: variants?.length ? variants : undefined, selectedKey: null });
+  }, []);
 
   const flags = useMemo(() => needFlags(state.needs, state.activeNeeds), [state.needs, state.activeNeeds]);
   const prefs = useMemo(() => buildPrefs(flags, state.scoring), [flags, state.scoring]);
+
+  const planCtx: CostContext = useMemo(
+    () => ({ prefs, needs: { widePaths: flags.widePaths, lowSlope: flags.lowSlope }, reports: state.reports, streetFlags: state.streetFlags, date: now }),
+    [prefs, flags, state.reports, state.streetFlags, now],
+  );
+
+  // Routes are computed in the browser from the bundled Camden path network, so they follow your preferences live
+  const trip: Trip = useMemo(() => {
+    const base = { from: tripIn.from, to: tripIn.to, selectedKey: tripIn.selectedKey };
+    if (!tripIn.to) return { ...base, status: "idle", variants: [] };
+    const start = tripIn.from?.coords ?? originPoint;
+    if (!start) return { ...base, status: "error", variants: [], error: "Choose a start point in Camden (or allow location)" };
+    if (graph && data) {
+      try {
+        const r = planRoutes(graph, data.spatial, start, tripIn.to.coords, planCtx);
+        return { ...base, status: "ready", variants: r.variants, source: r.source };
+      } catch (e) {
+        return { ...base, status: "error", variants: [], error: (e as Error).message };
+      }
+    }
+    const fb = tripIn.fallback ?? cachedVariants(start, tripIn.to.coords);
+    if (fb) return { ...base, status: "ready", variants: fb, source: "cached" };
+    if (graphError) return { ...base, status: "error", variants: [], error: "Couldn't load the Camden path network" };
+    return { ...base, status: "loading", variants: [] };
+  }, [tripIn, originPoint, graph, data, planCtx, graphError]);
 
   const scored = useMemo(() => {
     if (!data || trip.status !== "ready" || !trip.variants.length) return [];
@@ -176,7 +181,7 @@ export default function App() {
     return scored.find((s) => s.key === trip.selectedKey) ?? choice.pick;
   }, [choice, scored, trip.selectedKey]);
 
-  const selectVariant = useCallback((key: string) => setTripState((t) => ({ ...t, selectedKey: key })), []);
+  const selectVariant = useCallback((key: string) => setTripIn((t) => ({ ...t, selectedKey: key })), []);
 
   const go = useCallback((s: Screen, sheet: NavSheet = null) => {
     setScreen(s);
@@ -194,6 +199,8 @@ export default function App() {
     requestLocation,
     trip,
     setTrip,
+    graph,
+    planCtx,
     selectVariant,
     scored,
     choice,

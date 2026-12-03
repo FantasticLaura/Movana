@@ -23,6 +23,19 @@ export interface SavedRoute {
   createdAt: number;
   kind: "saved" | "created";
   variants?: RouteVariant[];
+  /** Need tags (e.g. Step-free, Well lit) and community group ids this route is shared with */
+  tags?: string[];
+  groups?: string[];
+}
+
+export interface ChatMessage {
+  id: string;
+  groupId: string;
+  channel: "announcements" | "chat";
+  text: string;
+  at: number;
+  /** Set when the message shares one of your routes */
+  routeId?: string;
 }
 
 export interface FinishedRoute {
@@ -72,6 +85,8 @@ export interface Layers {
   loudRoads: boolean;
   bikeTheft: boolean;
   steps: boolean;
+  tubeRail: boolean;
+  busStops: boolean;
   rLift: boolean;
   rClosed: boolean;
   rAccident: boolean;
@@ -94,6 +109,8 @@ export interface AppState {
   streetFlags: StreetFlags;
   profile: Profile;
   groups: Group[];
+  /** Messages you posted in community chats (demo messages come from data/communityDemo) */
+  messages: ChatMessage[];
   layers: Layers;
   sharingLive: boolean;
 }
@@ -129,10 +146,13 @@ export const DEFAULT_STATE: AppState = {
     { id: "g4", name: "Stroller Parents Club", detail: "Ramp routes, nap-friendly stops", members: 540, joined: false, notify: false, color: "#F2B84B", tint: "#FCF1DC", icon: "stroller" },
     { id: "g5", name: "Low-Vision Navigators", detail: "Audio cues, tactile paving reports", members: 312, joined: false, notify: false, color: "#C4573A", tint: "#FBE9E3", icon: "walk" },
   ],
+  messages: [],
   layers: {
     routeAlerts: true,
     safeHavens: "open",
     policeStations: false,
+    tubeRail: true,
+    busStops: false,
     streetLights: false,
     crimeHotspots: false,
     phoneSnatches: false,

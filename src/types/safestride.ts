@@ -83,11 +83,28 @@ export interface RouteStep {
   location: LngLat;
 }
 
+/** Facts from the OSM path network a route actually uses (Movana router). */
+export interface RouteMeta {
+  kind?: "fastest" | "safest" | "both";
+  stepsPoints: LngLat[];
+  stepsM: number;
+  narrowM: number;
+  steepM: number;
+  wideM: number;
+  flatM: number;
+  roughM: number;
+  litTaggedM: number;
+  unlitTaggedM: number;
+  wheelNoM: number;
+  footwayM: number;
+}
+
 export interface RouteVariant {
   coordinates: LngLat[];
   distanceM: number;
   durationS: number;
   steps: RouteStep[];
+  meta?: RouteMeta;
 }
 
 export interface Journey {

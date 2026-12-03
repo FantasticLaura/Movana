@@ -1,13 +1,12 @@
 import { useRef, useState } from "react";
 import { useApp } from "@/App";
-import { DEFAULT_WEIGHTS } from "@/lib/communityIntelligence";
-import { formatDistance } from "@/lib/movana";
+import InsightsSheet, { GardenCard, WeekCard } from "@/screens/Insights";
 import type { Contact, Profile } from "@/store";
-import type { PreferenceWeights, TravelMode } from "@/types/community";
-import { C, FONT, Sheet, chip, inputStyle, outlineBtn, primaryBtn } from "@/ui";
+import type { TravelMode } from "@/types/community";
+import { C, FONT, Sheet, inputStyle, outlineBtn, primaryBtn } from "@/ui";
 
 const shadow = "0 2px 10px rgba(24,48,42,.1)";
-type SheetId = null | "edit" | "needs" | "contacts" | "support";
+type SheetId = null | "edit" | "needs" | "stats" | "contacts" | "support";
 
 function readImage(f: File, max: number, cb: (url: string) => void) {
   const img = new Image();
@@ -38,24 +37,6 @@ export default function ProfileScreen() {
   const joined = state.groups.filter((g) => g.joined).length;
   const helped = myReports.reduce((a, r) => a + Math.max(0, r.confirmations - 1), 0);
   const needLabels = state.activeNeeds.map((id) => state.needs.find((n) => n.id === id)?.label).filter(Boolean) as string[];
-
-  // This week: from finished journeys and reports in the app
-  const weekAgo = Date.now() - 7 * 86400_000;
-  const weekTrips = state.finished.filter((f) => f.finishedAt >= weekAgo);
-  const weekKm = weekTrips.reduce((a, f) => a + f.distanceM, 0) / 1000;
-  const weekReports = myReports.filter((r) => r.createdAt >= weekAgo).length;
-  const days = Array.from({ length: 7 }, (_, i) => {
-    const start = new Date();
-    start.setHours(0, 0, 0, 0);
-    start.setDate(start.getDate() - (6 - i));
-    const end = start.getTime() + 86400_000;
-    return weekTrips.filter((f) => f.finishedAt >= start.getTime() && f.finishedAt < end).reduce((a, f) => a + f.distanceM, 0);
-  });
-  const maxDay = Math.max(1, ...days);
-  const points = myReports.length + state.savedRoutes.length + state.finished.length;
-  const level = 1 + Math.floor(points / 5);
-  const progress = ((points % 5) / 5) * 100;
-  const ring = (value: number, goal: number) => 163.4 * (1 - Math.min(1, value / goal));
 
   const row = (bg: string, stroke: string, icon: string, title: string, sub: string | null, onClick: () => void) => (
     <button
@@ -269,7 +250,7 @@ export default function ProfileScreen() {
               '<circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 00-.2-1.6l2-1.5-2-3.4-2.3.9a7 7 0 00-2.8-1.6L13.2 2h-2.4l-.5 2.8a7 7 0 00-2.8 1.6l-2.3-.9-2 3.4 2 1.5A7 7 0 005 12c0 .5.1 1.1.2 1.6l-2 1.6 2 3.4 2.3-1a7 7 0 002.8 1.7l.5 2.7h2.4l.5-2.7a7 7 0 002.8-1.7l2.3 1 2-3.4-2-1.6c.1-.5.2-1.1.2-1.6z"/>',
               "My stats",
               "Routes, reports, impact",
-              () => weekRef.current?.scrollIntoView({ behavior: "smooth" }),
+              () => setSheet("stats"),
             )}
             {row(
               C.paleBlue,
@@ -288,67 +269,14 @@ export default function ProfileScreen() {
             <div style={{ height: 1, background: "#EEF2EC", margin: "0 4px" }} />
             {row(C.land, C.muted, '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.2a2.5 2.5 0 014.9.8c0 1.6-2.4 2-2.4 3.5M12 17h.01"/>', "Help & support", null, () => setSheet("support"))}
           </div>
-          <div ref={weekRef} style={{ background: "#fff", borderRadius: 22, padding: 18, display: "flex", flexDirection: "column", gap: 14, boxShadow: shadow }}>
-            <span style={{ fontSize: 15, fontWeight: 800, color: C.ink }}>This week</span>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              {[
-                [weekKm.toFixed(1), "km", ring(weekKm, 10), C.green],
-                [String(weekTrips.length), "journeys", ring(weekTrips.length, 10), C.blue],
-                [String(weekReports), "reports", ring(weekReports, 5), C.amber],
-              ].map(([v, l, off, col]) => (
-                <div key={l as string} style={{ position: "relative", display: "flex", alignItems: "center", justifyContent: "center" }}>
-                  <svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true">
-                    <circle cx="32" cy="32" r="26" fill="none" stroke={C.land} strokeWidth="7" />
-                    <circle
-                      cx="32"
-                      cy="32"
-                      r="26"
-                      fill="none"
-                      stroke={col as string}
-                      strokeWidth="7"
-                      strokeLinecap="round"
-                      strokeDasharray="163.4"
-                      strokeDashoffset={off as number}
-                      transform="rotate(-90 32 32)"
-                    />
-                  </svg>
-                  <div style={{ position: "absolute", display: "flex", flexDirection: "column", alignItems: "center" }}>
-                    <span style={{ fontSize: 13, fontWeight: 800 }}>{v}</span>
-                    <span style={{ fontSize: 9, fontWeight: 700, color: C.muted }}>{l}</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-            <div style={{ display: "flex", alignItems: "flex-end", gap: 6, height: 46, paddingTop: 4 }} aria-label={`Distance per day: ${days.map((d) => formatDistance(d)).join(", ")}`}>
-              {days.map((d, i) => (
-                <div key={i} style={{ width: 9, height: Math.max(4, (d / maxDay) * 46), borderRadius: 5, background: i === 6 ? C.green : d ? C.blue : C.land }} />
-              ))}
-            </div>
+          <div ref={weekRef}>
+            <WeekCard />
           </div>
-          <div style={{ background: "#fff", borderRadius: 22, padding: 18, display: "flex", flexDirection: "column", alignItems: "center", gap: 10, boxShadow: shadow }}>
-            <span style={{ fontSize: 15, fontWeight: 800, color: C.ink, alignSelf: "flex-start" }}>Your garden</span>
-            <span style={{ fontSize: 13, fontWeight: 600, color: C.muted, alignSelf: "flex-start" }}>Grows every time you report an issue or add a route</span>
-            <svg viewBox="0 0 200 150" width="200" height="150" aria-hidden="true">
-              <ellipse cx="100" cy="138" rx="70" ry="10" fill="#CFE3D3" />
-              <rect x="94" y="80" width="12" height="60" rx="6" fill="#6B8F7A" />
-              <ellipse cx="70" cy="95" rx="16" ry="25.6" fill="#1E6B4A" transform="rotate(20 70 95)" />
-              <ellipse cx="130" cy="90" rx="18" ry="28.8" fill="#2E8B6F" transform="rotate(20 130 90)" />
-              <ellipse cx="100" cy="68" rx="20" ry="32" fill="#1E6B4A" transform="rotate(20 100 68)" />
-              <ellipse cx="78" cy="70" rx="14" ry="22.4" fill="#7FB18F" transform="rotate(20 78 70)" />
-              <ellipse cx="122" cy="72" rx="14" ry="22.4" fill="#7FB18F" transform="rotate(20 122 72)" />
-              <circle cx="100" cy="55" r="9" fill="#F2B84B" />
-            </svg>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, width: "100%" }}>
-              <div style={{ flex: 1, height: 10, borderRadius: 5, background: C.land, overflow: "hidden" }}>
-                <div style={{ width: `${progress}%`, height: "100%", background: C.green }} />
-              </div>
-              <span style={{ fontSize: 12, fontWeight: 800, color: C.green }}>Level {level}</span>
-            </div>
-          </div>
+          <GardenCard />
         </div>
       </div>
       {sheet === "edit" && <EditProfileSheet onClose={() => setSheet(null)} />}
-      {sheet === "needs" && <NeedsSettingsSheet onClose={() => setSheet(null)} />}
+      {(sheet === "needs" || sheet === "stats") && <InsightsSheet initialTab={sheet === "needs" ? "prefs" : "stats"} onClose={() => setSheet(null)} />}
       {sheet === "contacts" && <ContactsSheet onClose={() => setSheet(null)} />}
       {sheet === "support" && <SupportSheet onClose={() => setSheet(null)} />}
     </>
@@ -417,117 +345,6 @@ function EditProfileSheet({ onClose }: { onClose: () => void }) {
       <button onClick={save} style={primaryBtn(C.green, 52)}>
         Save profile
       </button>
-    </Sheet>
-  );
-}
-
-/* Accessibility & needs: ported from CamZen ProfileModal (travel mode, preferences, weights, blocked streets) */
-function NeedsSettingsSheet({ onClose }: { onClose: () => void }) {
-  const { state, update } = useApp();
-  const s = state.scoring;
-  const set = (patch: Partial<typeof s>) => update((st) => ({ ...st, scoring: { ...st.scoring, ...patch } }));
-  const setW = (k: keyof PreferenceWeights, v: number) => set({ weights: { ...s.weights, [k]: v } });
-  const [street, setStreet] = useState("");
-  const modes: [TravelMode, string][] = [
-    ["pedestrian", "Walking"],
-    ["wheelchair", "Wheelchair / step-free"],
-    ["sensory_sensitive", "Sensory-sensitive"],
-    ["cyclist", "Cyclist"],
-  ];
-  const toggles: [keyof typeof s, string][] = [
-    ["stepFree", "Always step-free"],
-    ["brightMainRoads", "Bright main roads"],
-    ["avoidCrime", "Avoid crime hotspots"],
-    ["avoidLoudRoads", "Avoid loud roads"],
-  ];
-  const sliders: [keyof PreferenceWeights, string, number, number][] = [
-    ["lightingWeight", "Street lighting priority", 1, 10],
-    ["crimeAvoidanceWeight", "Crime avoidance", 1, 10],
-    ["safeHavenWeight", "Safe Haven proximity", 1, 10],
-    ["quietRouteWeight", "Quiet routes", 1, 10],
-    ["maxDetourMin", "Maximum detour (min)", 2, 15],
-  ];
-  return (
-    <Sheet top={60} label="Accessibility and needs" onClose={onClose}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <span style={{ fontSize: 24, fontWeight: 800, color: C.forest }}>Accessibility & needs</span>
-        <button onClick={onClose} style={{ height: 44, border: 0, background: "none", color: C.blueDeep, font: `800 15px ${FONT}`, cursor: "pointer" }}>
-          Done
-        </button>
-      </div>
-      <span style={label}>How you travel</span>
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-        {modes.map(([m, l]) => (
-          <button
-            key={m}
-            aria-pressed={s.travelMode === m}
-            onClick={() => set({ travelMode: s.travelMode === m ? undefined : m })}
-            style={{ ...chip(s.travelMode === m), height: 40, fontSize: 13, boxShadow: "none" }}
-          >
-            {l}
-          </button>
-        ))}
-      </div>
-      <span style={label}>Needs</span>
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-        {state.needs.map((n) => (
-          <button
-            key={n.id}
-            aria-pressed={state.activeNeeds.includes(n.id)}
-            onClick={() => update((st) => ({ ...st, activeNeeds: st.activeNeeds.includes(n.id) ? st.activeNeeds.filter((x) => x !== n.id) : [...st.activeNeeds, n.id] }))}
-            style={{ ...chip(state.activeNeeds.includes(n.id)), height: 40, fontSize: 13, boxShadow: "none" }}
-          >
-            {n.label}
-          </button>
-        ))}
-      </div>
-      <span style={label}>Route preferences</span>
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-        {toggles.map(([k, l]) => (
-          <button key={k} aria-pressed={Boolean(s[k])} onClick={() => set({ [k]: !s[k] } as never)} style={{ ...chip(Boolean(s[k]), "green"), height: 40, fontSize: 13, boxShadow: "none" }}>
-            {l}
-          </button>
-        ))}
-      </div>
-      <span style={label}>Weights (learned from your journey ratings)</span>
-      {sliders.map(([k, l, min, max]) => (
-        <label key={k} style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 14, fontWeight: 700, color: C.ink, flex: "none" }}>
-          <span style={{ display: "flex", justifyContent: "space-between" }}>
-            {l}
-            <span style={{ color: C.green }}>{s.weights[k]}</span>
-          </span>
-          <input type="range" min={min} max={max} value={s.weights[k]} onChange={(e) => setW(k, Number(e.target.value))} style={{ accentColor: C.green }} />
-        </label>
-      ))}
-      <button onClick={() => set({ weights: { ...DEFAULT_WEIGHTS } })} style={{ ...outlineBtn(44), flex: "none" }}>
-        Reset weights
-      </button>
-      <span style={label}>Streets I don't like</span>
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (street.trim()) set({ blockedStreets: [...s.blockedStreets, street.trim()] });
-          setStreet("");
-        }}
-        style={{ display: "flex", gap: 8, flex: "none" }}
-      >
-        <input value={street} onChange={(e) => setStreet(e.target.value)} placeholder="e.g. Camden High Street" aria-label="Street to avoid" style={{ ...inputStyle, flex: 1 }} />
-        <button type="submit" style={{ ...primaryBtn(C.green, 48), padding: "0 18px" }}>
-          Add
-        </button>
-      </form>
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-        {s.blockedStreets.map((st) => (
-          <button
-            key={st}
-            onClick={() => set({ blockedStreets: s.blockedStreets.filter((x) => x !== st) })}
-            aria-label={`Remove ${st}`}
-            style={{ ...chip(true, "green"), height: 36, fontSize: 13, boxShadow: "none" }}
-          >
-            {st} ✕
-          </button>
-        ))}
-      </div>
     </Sheet>
   );
 }
