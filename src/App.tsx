@@ -25,6 +25,12 @@ import RoutesScreen from "@/screens/Routes";
 import CommunityScreen from "@/screens/Community";
 import ProfileScreen from "@/screens/Profile";
 
+/** "Leave now", "Depart at" or "Arrive by", as in Google Maps / Citymapper */
+export interface TripTime {
+  mode: "now" | "depart" | "arrive";
+  at: Date;
+}
+
 export type Screen = "navigate" | "routes" | "community" | "profile";
 export type NavSheet = null | "needs" | "report" | "help" | "layers" | "search" | "feedback";
 
@@ -58,6 +64,10 @@ interface Ctx {
   update: Update;
   toast: (t: string) => void;
   now: Date;
+  /** Time the trip is planned for (now, a departure time or an arrive-by time) */
+  tripTime: TripTime;
+  setTripTime: (t: TripTime) => void;
+  when: Date;
   location: LngLat | null;
   requestLocation: () => Promise<LngLat | null>;
   trip: Trip;
@@ -93,6 +103,9 @@ export default function App() {
   const [screen, setScreen] = useState<Screen>("navigate");
   const [navSheet, setNavSheet] = useState<NavSheet>(null);
   const [now, setNow] = useState(() => new Date());
+  const [tripTime, setTripTime] = useState<TripTime>(() => ({ mode: "now", at: new Date() }));
+  // Lighting, Safe Haven opening hours etc. are judged at the time you plan to walk
+  const when = tripTime.mode === "now" ? now : tripTime.at;
   const [tripIn, setTripIn] = useState<TripInput>({
     from: { name: firstJourney.from.shortName, coords: firstJourney.from.coords },
     to: { name: firstJourney.to.shortName, coords: firstJourney.to.coords },
@@ -146,8 +159,8 @@ export default function App() {
   const prefs = useMemo(() => buildPrefs(flags, state.scoring), [flags, state.scoring]);
 
   const planCtx: CostContext = useMemo(
-    () => ({ prefs, needs: { widePaths: flags.widePaths, lowSlope: flags.lowSlope }, reports: state.reports, streetFlags: state.streetFlags, date: now }),
-    [prefs, flags, state.reports, state.streetFlags, now],
+    () => ({ prefs, needs: { widePaths: flags.widePaths, lowSlope: flags.lowSlope }, reports: state.reports, streetFlags: state.streetFlags, date: when }),
+    [prefs, flags, state.reports, state.streetFlags, when],
   );
 
   // Routes are computed in the browser from the bundled Camden path network, so they follow your preferences live
@@ -172,8 +185,8 @@ export default function App() {
 
   const scored = useMemo(() => {
     if (!data || trip.status !== "ready" || !trip.variants.length) return [];
-    return scoreVariants(trip.variants, data.datasets, data.spatial, prefs, flags, state.reports, state.streetFlags, now);
-  }, [data, trip.status, trip.variants, prefs, flags, state.reports, state.streetFlags, now]);
+    return scoreVariants(trip.variants, data.datasets, data.spatial, prefs, flags, state.reports, state.streetFlags, when);
+  }, [data, trip.status, trip.variants, prefs, flags, state.reports, state.streetFlags, when]);
 
   const choice = useMemo(() => (scored.length ? chooseRoutes(scored) : null), [scored]);
   const selected = useMemo(() => {
@@ -195,6 +208,9 @@ export default function App() {
     update,
     toast,
     now,
+    tripTime,
+    setTripTime,
+    when,
     location,
     requestLocation,
     trip,

@@ -158,3 +158,25 @@ export function computeWalkerProgress(
     cycleMs,
   };
 }
+/** Where a point sits along a polyline: fraction t in [0, 1], metres along, and distance off the line. */
+export function progressAlongLine(coords: LngLat[], p: LngLat): { t: number; alongM: number; offM: number; totalM: number } {
+  let total = 0;
+  let best = { alongM: 0, offM: Infinity };
+  for (let i = 0; i < coords.length - 1; i++) {
+    const a = coords[i]!;
+    const b = coords[i + 1]!;
+    const seg = distM(a, b);
+    // project in a local metric frame
+    const kx = Math.cos((a[1] * Math.PI) / 180);
+    const ax = 0, ay = 0;
+    const bx = (b[0] - a[0]) * kx, by = b[1] - a[1];
+    const px = (p[0] - a[0]) * kx, py = p[1] - a[1];
+    const len2 = bx * bx + by * by;
+    const u = len2 > 0 ? Math.max(0, Math.min(1, ((px - ax) * bx + (py - ay) * by) / len2)) : 0;
+    const q: LngLat = [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u];
+    const off = distM(p, q);
+    if (off < best.offM) best = { alongM: total + seg * u, offM: off };
+    total += seg;
+  }
+  return { t: total > 0 ? best.alongM / total : 0, alongM: best.alongM, offM: best.offM, totalM: total };
+}

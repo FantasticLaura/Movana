@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useApp, type Data } from "@/App";
+import { useApp, type Data, type TripTime } from "@/App";
 import MapView, { type MapPin, type MapRoute } from "@/MapView";
-import { pointAlongLine, distM, bearingDeg } from "@/lib/geo";
+import { pointAlongLine, distM, bearingDeg, progressAlongLine } from "@/lib/geo";
 import { computeFollowedForwardReroute } from "@/lib/routeScoring";
 import { routeForward } from "@/lib/router";
 import {
@@ -67,12 +67,14 @@ export default function NavigateScreen() {
   const [gpsWalker, setGpsWalker] = useState<LngLat | null>(null);
   const [finishedInfo, setFinishedInfo] = useState<ScoredVariant | null>(null);
   const [longPress, setLongPress] = useState<LngLat | null>(null);
+  const [reportAt, setReportAt] = useState<LngLat | null>(null);
   const [reportDraft, setReportDraft] = useState("");
   const [guidance, setGuidance] = useState<{ g: ActiveGuidance; path: RouteVariant | null } | null>(null);
   const anim = useRef<number>();
   const watchId = useRef<number>();
 
   const walker: LngLat | null = gpsWalker ?? (walkT !== null && selected ? pointAlongLine(selected.route.coordinates, walkT) : null);
+  const live = gpsWalker !== null;
   const navigating = walkT !== null || gpsWalker !== null;
 
   /* map content */
@@ -115,7 +117,11 @@ export default function NavigateScreen() {
 
   const fitKey = `${trip.from?.name}|${trip.to?.name}|${trip.variants.length}|${trip.status}|${navSheet === "needs"}`;
 
-  /* navigation (Start): one run along the route, or real GPS when you're on it */
+  /* navigation (Start): follows your live location along the route, re-planning if you leave it */
+  const [locIssue, setLocIssue] = useState<null | "blocked" | "outside">(null);
+  const selRef = useRef(selected);
+  selRef.current = selected;
+  const lastReroute = useRef(0);
   const stop = () => {
     if (anim.current) cancelAnimationFrame(anim.current);
     if (watchId.current !== undefined) navigator.geolocation.clearWatch(watchId.current);
@@ -132,29 +138,59 @@ export default function NavigateScreen() {
   };
 
   const start = async () => {
-    if (!selected) return;
+    if (!selected || !trip.to) return;
     if (navigating) {
       stop();
       return;
     }
-    const v = selected;
-    const here = app.location;
-    const onRoute = here && inCamden(here) && distM(here, v.route.coordinates[0]!) < 250;
-    if (onRoute && "geolocation" in navigator) {
-      setGpsWalker(here);
-      toast("Navigating with your live location");
-      watchId.current = navigator.geolocation.watchPosition(
-        (p) => {
-          const c: LngLat = [p.coords.longitude, p.coords.latitude];
-          setGpsWalker(c);
-          if (distM(c, v.route.coordinates.at(-1)!) < 30) arrive(v);
-        },
-        () => undefined,
-        { enableHighAccuracy: true },
-      );
-      return;
+    setLocIssue(null);
+    const here = await app.requestLocation();
+    if (!here) return setLocIssue("blocked");
+    if (!inCamden(here)) return setLocIssue("outside");
+    if (app.tripTime.mode !== "now") app.setTripTime({ mode: "now", at: new Date() });
+    // Like Google Maps: if you're not at the route's start, plan from where you are
+    if (distM(here, selected.route.coordinates[0]!) > 60) {
+      app.setTrip({ name: "My location", coords: here }, trip.to);
+      lastReroute.current = Date.now();
     }
-    // Demo run: animate once along the route (no loop)
+    const to = trip.to;
+    setGpsWalker(here);
+    setWalkT(0);
+    toast("Navigating with your live location");
+    watchId.current = navigator.geolocation.watchPosition(
+      (p) => {
+        const c: LngLat = [p.coords.longitude, p.coords.latitude];
+        setGpsWalker(c);
+        const v = selRef.current;
+        if (!v) return;
+        if (distM(c, to.coords) < 30) return arrive(v);
+        const pr = progressAlongLine(v.route.coordinates, c);
+        // Off the route by more than 50 m: re-plan from here (at most every 20 s)
+        if (pr.offM > 50 && Date.now() - lastReroute.current > 20_000) {
+          lastReroute.current = Date.now();
+          app.setTrip({ name: "My location", coords: c }, to);
+          toast("Rerouting from your location");
+          setWalkT(0);
+          return;
+        }
+        setWalkT(pr.t);
+      },
+      (err) => {
+        // Only give up if permission is refused; brief GPS dropouts are ignored
+        if (err.code === err.PERMISSION_DENIED) {
+          stop();
+          setLocIssue("blocked");
+        }
+      },
+      { enableHighAccuracy: true, maximumAge: 5000 },
+    );
+  };
+
+  /* Preview: an animated walk along the route, only when you ask for it */
+  const preview = () => {
+    if (!selected) return;
+    setLocIssue(null);
+    const v = selected;
     const DURATION = Math.min(30_000, Math.max(12_000, v.route.durationS * 15));
     const t0 = performance.now();
     const step = (t: number) => {
@@ -322,7 +358,7 @@ export default function NavigateScreen() {
 
       {/* Route summary sheet (Navigate design) */}
       {saving && trip.to && <SaveRouteSheet title={`${trip.from?.name ?? "My location"} → ${trip.to.name}`} onClose={() => setSaving(false)} onSave={doSave} />}
-      {(navSheet === null || navSheet === "search") && !guidance && <RouteSheet navigating={navigating} walkT={walkT} onStart={start} onSave={save} onOpenNeeds={() => setNavSheet("needs")} />}
+      {(navSheet === null || navSheet === "search") && !guidance && <RouteSheet navigating={navigating} live={live} walkT={walkT} locIssue={locIssue} onDismissIssue={() => setLocIssue(null)} onPreview={preview} onStart={start} onSave={save} onOpenNeeds={() => setNavSheet("needs")} />}
       {(navSheet === null || navSheet === "search") && guidance && (
         <GuidanceCard
           g={guidance.g}
@@ -340,10 +376,11 @@ export default function NavigateScreen() {
       {navSheet === "report" && data && (
         <ReportSheet
           data={data}
-          at={walker ?? (app.location && inCamden(app.location) ? app.location : null) ?? originPoint ?? trip.to?.coords ?? null}
+          at={reportAt ?? walker ?? (app.location && inCamden(app.location) ? app.location : null) ?? originPoint ?? trip.to?.coords ?? null}
           initialText={reportDraft}
           onClose={() => {
             setReportDraft("");
+            setReportAt(null);
             setNavSheet(null);
           }}
         />
@@ -395,6 +432,16 @@ export default function NavigateScreen() {
               Cancel
             </button>
           </div>
+          <button
+            style={{ ...outlineBtn(40), borderColor: C.terracotta, color: C.terracotta, fontSize: 14 }}
+            onClick={() => {
+              setReportAt(longPress);
+              setLongPress(null);
+              setNavSheet("report");
+            }}
+          >
+            Report an issue here
+          </button>
         </div>
       )}
     </div>
@@ -407,9 +454,33 @@ function roundBtn(top: number, bg: string = C.forest): React.CSSProperties {
 
 /* ------------------------------------------------------------------ */
 
-function RouteSheet({ navigating, walkT, onStart, onSave, onOpenNeeds }: { navigating: boolean; walkT: number | null; onStart: () => void; onSave: () => void; onOpenNeeds: () => void }) {
-  const { trip, selected, choice, state, flags, prefs, now, selectVariant } = useApp();
-  const [expanded, setExpanded] = useState(false);
+type SheetSize = "min" | "mid" | "full";
+
+function RouteSheet({
+  navigating,
+  live,
+  walkT,
+  locIssue,
+  onDismissIssue,
+  onPreview,
+  onStart,
+  onSave,
+  onOpenNeeds,
+}: {
+  navigating: boolean;
+  live: boolean;
+  walkT: number | null;
+  locIssue: null | "blocked" | "outside";
+  onDismissIssue: () => void;
+  onPreview: () => void;
+  onStart: () => void;
+  onSave: () => void;
+  onOpenNeeds: () => void;
+}) {
+  const { trip, selected, choice, state, flags, prefs, now, selectVariant, tripTime } = useApp();
+  const [size, setSize] = useState<SheetSize>("mid");
+  const expanded = size === "full";
+  const setExpanded = (v: boolean | ((x: boolean) => boolean)) => setSize((cur) => ((typeof v === "function" ? v(cur === "full") : v) ? "full" : "mid"));
   const drag = useRef<{ y: number; moved: boolean } | null>(null);
   const notes = useMemo(() => (choice && selected ? routeNotes(choice.all, selected) : []), [choice, selected]);
   const sheet: React.CSSProperties = {
@@ -417,7 +488,7 @@ function RouteSheet({ navigating, walkT, onStart, onSave, onOpenNeeds }: { navig
     left: 0,
     right: 0,
     bottom: 76,
-    ...(expanded ? { top: 110 } : { height: "min(312px, calc(100% - 200px))" }),
+    ...(size === "full" ? { top: 110 } : size === "min" ? { height: 112 } : { minHeight: "min(312px, calc(100% - 200px))", maxHeight: "calc(100% - 130px)", overflowY: "auto" }),
     background: "#fff",
     borderRadius: "28px 28px 0 0",
     padding: "10px 20px 16px",
@@ -429,11 +500,13 @@ function RouteSheet({ navigating, walkT, onStart, onSave, onOpenNeeds }: { navig
     zIndex: 25,
     transition: "top .25s ease, height .25s ease",
   };
-  // Drag the handle up to expand, down to collapse; tap toggles
+  // Drag the handle up to expand, down to collapse (fully down shows just time + next direction); tap toggles
+  const up = () => setSize((x) => (x === "min" ? "mid" : "full"));
+  const down = () => setSize((x) => (x === "full" ? "mid" : "min"));
   const handle = (
     <button
-      aria-label={expanded ? "Show less route info" : "Show all route info"}
-      aria-expanded={expanded}
+      aria-label={size === "full" ? "Show less route info" : size === "min" ? "Show route details" : "Show all route info"}
+      aria-expanded={size !== "min"}
       onPointerDown={(e) => {
         drag.current = { y: e.clientY, moved: false };
         (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
@@ -442,11 +515,11 @@ function RouteSheet({ navigating, walkT, onStart, onSave, onOpenNeeds }: { navig
         const d = drag.current;
         if (!d) return;
         const dy = e.clientY - d.y;
-        if (dy < -30 && !expanded) (setExpanded(true), (d.moved = true), (d.y = e.clientY));
-        if (dy > 30 && expanded) (setExpanded(false), (d.moved = true), (d.y = e.clientY));
+        if (dy < -30) (up(), (d.moved = true), (d.y = e.clientY));
+        if (dy > 30) (down(), (d.moved = true), (d.y = e.clientY));
       }}
       onPointerUp={() => {
-        if (drag.current && !drag.current.moved) setExpanded((x) => !x);
+        if (drag.current && !drag.current.moved) setSize((x) => (x === "mid" ? "full" : "mid"));
         drag.current = null;
       }}
       style={{ alignSelf: "stretch", height: 22, margin: "-10px -20px -6px", border: 0, background: "none", cursor: "grab", display: "flex", justifyContent: "center", alignItems: "center", touchAction: "none", flex: "none" }}
@@ -468,7 +541,46 @@ function RouteSheet({ navigating, walkT, onStart, onSave, onOpenNeeds }: { navig
     );
   }
   const remaining = walkT !== null ? Math.max(1, Math.round(selected.analysis.durationMin * (1 - walkT))) : selected.analysis.durationMin;
-  const arrive = new Date(now.getTime() + remaining * 60_000);
+  const durMs = (navigating ? remaining : selected.analysis.durationMin) * 60_000;
+  const planned = !navigating && tripTime.mode !== "now";
+  const leave = planned ? (tripTime.mode === "depart" ? tripTime.at : new Date(tripTime.at.getTime() - durMs)) : now;
+  const arrive = planned && tripTime.mode === "arrive" ? tripTime.at : new Date(leave.getTime() + durMs);
+  // Next direction: the first manoeuvre ahead of where you are on the route
+  const doneM = (walkT ?? 0) * selected.route.distanceM;
+  let acc = 0;
+  let next = selected.route.steps[0];
+  let toNextM = 0;
+  for (const st of selected.route.steps) {
+    if (acc > doneM + 5 || st === selected.route.steps[0]) {
+      next = st;
+      toNextM = Math.max(0, acc - doneM);
+      if (acc > doneM + 5) break;
+    }
+    acc += st.distanceM;
+  }
+  const nextText = next ? (toNextM > 0 && navigating ? `In ${formatDistance(toNextM)}: ${next.instruction}` : next.instruction) : "Follow the route";
+  if (size === "min") {
+    return (
+      <div style={sheet}>
+        {handle}
+        <button onClick={() => setSize("mid")} aria-label="Show route details" style={{ border: 0, background: "none", padding: 0, textAlign: "left", cursor: "pointer", display: "flex", flexDirection: "column", gap: 4, font: `800 14px ${FONT}` }}>
+          <span style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
+            <span style={{ fontSize: 26, fontWeight: 800, color: C.green }}>{remaining} min</span>
+            <span style={{ fontSize: 14, fontWeight: 700, color: C.muted }}>
+              {formatDistance(selected.route.distanceM * (1 - (walkT ?? 0)))} · arrive {formatClock(arrive)}
+              {live ? " · live" : ""}
+            </span>
+          </span>
+          <span style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 15, color: C.ink, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+            <span aria-hidden="true" style={{ flex: "none", width: 24, height: 24, borderRadius: 12, background: C.blue, color: "#fff", display: "inline-flex", alignItems: "center", justifyContent: "center", fontSize: 14 }}>
+              ↑
+            </span>
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{nextText}</span>
+          </span>
+        </button>
+      </div>
+    );
+  }
   const fastestV = choice.fastest;
   const safestV = choice.all.find((v) => v.key === "safest") ?? null;
   const both = !safestV;
@@ -496,6 +608,7 @@ function RouteSheet({ navigating, walkT, onStart, onSave, onOpenNeeds }: { navig
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flex: "none" }}>
         <span style={{ fontSize: 32, fontWeight: 800, color: C.green }}>{remaining} min</span>
         <span style={{ fontSize: 15, fontWeight: 700, color: C.muted }}>
+          {planned ? `leave ${formatClock(leave)} · ` : ""}
           {formatDistance(walkT !== null ? selected.route.distanceM * (1 - walkT) : selected.route.distanceM)} · arrive {formatClock(arrive)}
         </span>
       </div>
@@ -522,6 +635,7 @@ function RouteSheet({ navigating, walkT, onStart, onSave, onOpenNeeds }: { navig
           <Section title="Trip">
             <InfoGrid
               items={[
+                ...(planned ? ([["Leave", formatClock(leave)]] as [string, string][]) : []),
                 ["Arrive", formatClock(arrive)],
                 ["Duration", `${remaining} min`],
                 ["Distance", formatDistance(selected.route.distanceM)],
@@ -571,7 +685,32 @@ function RouteSheet({ navigating, walkT, onStart, onSave, onOpenNeeds }: { navig
           </span>
         </div>
       )}
-      <div style={{ display: "flex", gap: 10, flex: "none", marginTop: expanded ? 0 : "auto" }}>
+      {navigating && !expanded && (
+        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14, fontWeight: 800, color: C.ink, flex: "none" }}>
+          <span aria-hidden="true" style={{ flex: "none", width: 24, height: 24, borderRadius: 12, background: C.blue, color: "#fff", display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
+            ↑
+          </span>
+          {nextText}
+        </div>
+      )}
+      {locIssue && (
+        <div role="alert" style={{ background: "#FBE6DE", borderRadius: 14, padding: "10px 12px", display: "flex", flexDirection: "column", gap: 6, flex: "none" }}>
+          <span style={{ font: `700 13px ${FONT}`, color: C.ink }}>
+            {locIssue === "outside"
+              ? "You're outside Camden. Movana can only guide you along routes in Camden."
+              : "Couldn't get your live location. Allow location access for this page and press Start again. (Some embedded previews block location.)"}
+          </span>
+          <span style={{ display: "flex", gap: 14 }}>
+            <button onClick={onPreview} style={{ border: 0, background: "none", padding: 0, font: `800 13px ${FONT}`, color: C.green, cursor: "pointer" }}>
+              Preview the walk instead
+            </button>
+            <button onClick={onDismissIssue} style={{ border: 0, background: "none", padding: 0, font: `800 13px ${FONT}`, color: C.muted, cursor: "pointer" }}>
+              Dismiss
+            </button>
+          </span>
+        </div>
+      )}
+      <div style={{ display: "flex", gap: 10, flex: "none", marginTop: expanded ? 0 : "auto", position: "sticky", bottom: -16, background: "#fff", padding: "4px 0 16px", marginBottom: -16 }}>
         <button onClick={onStart} style={{ ...primaryBtn(navigating ? C.terracotta : C.green), flex: 2, fontSize: 17 }}>
           {navigating ? "Stop" : "Start"}
         </button>
@@ -596,7 +735,7 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 
 function InfoGrid({ items }: { items: [string, string][] }) {
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0,1fr))", gap: 6 }}>
+    <div style={{ display: "grid", gridTemplateColumns: `repeat(${items.length}, minmax(0,1fr))`, gap: 6 }}>
       {items.map(([k, v]) => (
         <div key={k} style={{ background: C.paleGreen, borderRadius: 14, padding: "8px 6px", textAlign: "center", display: "flex", flexDirection: "column", gap: 2 }}>
           <span style={{ fontSize: 15, fontWeight: 800, color: C.ink, whiteSpace: "nowrap" }}>{v}</span>
@@ -811,6 +950,7 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
             To: {trip.to?.name ?? "…"}
           </button>
         </div>
+        <TripTimePicker />
         <label>
           <span style={{ position: "absolute", left: -9999 }}>{mode === "from" ? "Start" : "Destination"}</span>
           <input ref={inputRef} value={q} onChange={(e) => setQ(e.target.value)} placeholder={mode === "from" ? "Start: any place in Camden" : "Where to? Any place in Camden"} style={inputStyle} />
@@ -830,6 +970,78 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
         <span style={{ ...resultDetail, padding: "4px 6px" }}>Tip: long-press the map to pick any point.</span>
       </div>
     </>
+  );
+}
+
+
+/* Leave now / Depart at / Arrive by, chosen with the start and destination (like Google Maps or Citymapper) */
+function TripTimePicker() {
+  const { tripTime, setTripTime, selected, now } = useApp();
+  const [timeOpen, setTimeOpen] = useState(tripTime.mode !== "now");
+  const durMs = (selected?.analysis.durationMin ?? 0) * 60_000;
+  const leave = tripTime.mode === "depart" ? tripTime.at : tripTime.mode === "arrive" ? new Date(tripTime.at.getTime() - durMs) : now;
+  const arrive = tripTime.mode === "arrive" ? tripTime.at : new Date(leave.getTime() + durMs);
+  const timeLabel =
+    tripTime.mode === "now" ? "Leave now" : tripTime.mode === "depart" ? `Depart at ${formatClock(tripTime.at)}` : `Arrive by ${formatClock(tripTime.at)}`;
+  const setTime = (mode: TripTime["mode"], hhmm?: string) => {
+    if (mode === "now") return setTripTime({ mode, at: new Date() });
+    const base = hhmm ?? `${String(tripTime.at.getHours()).padStart(2, "0")}:${String(tripTime.at.getMinutes()).padStart(2, "0")}`;
+    const [h, m] = base.split(":").map(Number);
+    const at = new Date();
+    at.setHours(h ?? 0, m ?? 0, 0, 0);
+    if (at.getTime() < Date.now() - 60_000) at.setDate(at.getDate() + 1); // earlier than now → tomorrow
+    setTripTime({ mode, at });
+  };
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8, flex: "none" }}>
+      <button
+        aria-expanded={timeOpen}
+        onClick={() => setTimeOpen((x) => !x)}
+        style={{ alignSelf: "flex-start", height: 36, padding: "0 12px", borderRadius: 18, border: `1.5px solid ${C.chipLine}`, background: tripTime.mode === "now" ? "#fff" : C.paleBlue, color: C.blueDeep, font: `800 13px ${FONT}`, cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 6 }}
+      >
+        🕒 {timeLabel} {timeOpen ? "▴" : "▾"}
+      </button>
+      {timeOpen && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8, background: C.paleGreen, borderRadius: 16, padding: 10 }}>
+          <div role="radiogroup" aria-label="When" style={{ display: "flex", gap: 4, background: "#fff", borderRadius: 12, padding: 3 }}>
+            {(
+              [
+                ["now", "Leave now"],
+                ["depart", "Depart at"],
+                ["arrive", "Arrive by"],
+              ] as [TripTime["mode"], string][]
+            ).map(([m, l]) => (
+              <button
+                key={m}
+                role="radio"
+                aria-checked={tripTime.mode === m}
+                onClick={() => setTime(m)}
+                style={{ flex: 1, height: 34, border: 0, borderRadius: 10, background: tripTime.mode === m ? C.green : "transparent", color: tripTime.mode === m ? "#fff" : C.forest, font: `800 12px ${FONT}`, cursor: "pointer" }}
+              >
+                {l}
+              </button>
+            ))}
+          </div>
+          {tripTime.mode !== "now" && (
+            <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, font: `800 13px ${FONT}`, color: C.muted }}>
+              {tripTime.mode === "depart" ? "Leave at" : "Arrive by"}
+              <input
+                type="time"
+                value={`${String(tripTime.at.getHours()).padStart(2, "0")}:${String(tripTime.at.getMinutes()).padStart(2, "0")}`}
+                onChange={(e) => e.target.value && setTime(tripTime.mode, e.target.value)}
+                style={{ height: 38, border: `2px solid ${C.chipLine}`, borderRadius: 12, padding: "0 10px", font: `800 15px ${FONT}`, color: C.ink, background: "#fff" }}
+              />
+            </label>
+          )}
+          {tripTime.mode !== "now" && selected && (
+            <span style={{ font: `600 12px ${FONT}`, color: C.muted }}>
+              Leave {formatClock(leave)}
+              {leave.getDate() !== now.getDate() ? " tomorrow" : ""} · arrive {formatClock(arrive)}. Lighting and Safe Haven opening hours are checked for that time.
+            </span>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -959,8 +1171,14 @@ function NeedsSheet() {
 /* Report an incident                                                  */
 /* ------------------------------------------------------------------ */
 
-function ReportSheet({ data, at, onClose, initialText }: { data: Data; at: LngLat | null; onClose: () => void; initialText: string }) {
+function ReportSheet({ data, at: initialAt, onClose, initialText }: { data: Data; at: LngLat | null; onClose: () => void; initialText: string }) {
   const app = useApp();
+  // The report can be about any place in Camden, not only where you are
+  const [picked, setPicked] = useState<{ name: string; coords: LngLat } | null>(null);
+  const [changing, setChanging] = useState(false);
+  const [placeQ, setPlaceQ] = useState("");
+  const placeResults = useMemo(() => (placeQ.trim().length >= 2 ? localSearch(placeQ, data.datasets, data.streets).slice(0, 5) : []), [placeQ, data]);
+  const at = picked?.coords ?? initialAt;
   const [tile, setTile] = useState<TileId>(initialText ? "other" : "lift");
   const [details, setDetails] = useState(initialText);
   const [photo, setPhoto] = useState<string | null>(null);
@@ -1015,8 +1233,44 @@ function ReportSheet({ data, at, onClose, initialText }: { data: Data; at: LngLa
       </div>
       <div style={{ background: C.land, borderRadius: 14, padding: "12px 14px", fontSize: 14, fontWeight: 700, display: "flex", justifyContent: "space-between", gap: 8, flex: "none" }}>
         <span>Location</span>
-        <span style={{ color: C.green, textAlign: "right" }}>{street ? `${street} · now` : "Unknown: start a route or allow location"}</span>
+        <span style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+          <span style={{ color: C.green, textAlign: "right" }}>{picked ? `${picked.name}${street && street !== picked.name ? ` (${street})` : ""}` : street ? `${street} · now` : "Unknown: choose a place"}</span>
+          <button onClick={() => setChanging((x) => !x)} aria-expanded={changing} style={{ flex: "none", border: 0, background: "#fff", borderRadius: 12, padding: "4px 10px", font: `800 12px ${FONT}`, color: C.blueDeep, cursor: "pointer", minHeight: 30 }}>
+            Change
+          </button>
+        </span>
       </div>
+      {changing && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, flex: "none" }}>
+          <input autoFocus value={placeQ} onChange={(e) => setPlaceQ(e.target.value)} placeholder="Search a street or place in Camden" aria-label="Report location" style={inputStyle} />
+          <button
+            onClick={async () => {
+              const c = await app.requestLocation();
+              if (c && inCamden(c)) {
+                setPicked({ name: "My location", coords: c });
+                setChanging(false);
+              } else app.toast("Location outside Camden or unavailable");
+            }}
+            style={{ textAlign: "left", border: 0, background: C.paleGreen, borderRadius: 12, padding: "10px 14px", font: `800 14px ${FONT}`, color: C.ink, cursor: "pointer" }}
+          >
+            📍 Use my location
+          </button>
+          {placeResults.map((r) => (
+            <button
+              key={r.id}
+              onClick={() => {
+                setPicked({ name: r.name, coords: r.coords });
+                setChanging(false);
+                setPlaceQ("");
+              }}
+              style={{ textAlign: "left", border: 0, background: C.paleGreen, borderRadius: 12, padding: "10px 14px", font: `800 14px ${FONT}`, color: C.ink, cursor: "pointer" }}
+            >
+              {r.name} <span style={{ fontWeight: 600, color: C.muted, fontSize: 12 }}>· {r.detail}</span>
+            </button>
+          ))}
+          <span style={{ font: `600 12px ${FONT}`, color: C.muted }}>Tip: you can also long-press any spot on the map to report there.</span>
+        </div>
+      )}
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10, flex: "none" }}>
         {TILES.map((t) => (
           <button
