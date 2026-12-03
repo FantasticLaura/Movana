@@ -20,6 +20,8 @@ import { useAppState, type AppState, type PlacePoint, type Update } from "@/stor
 import { loadWalkGraph, type CostContext, type WalkGraph } from "@/lib/router";
 import type { CamdenDatasets, LngLat, ProfilePrefs, RouteVariant } from "@/types/safestride";
 import { C, FONT, Toast } from "@/ui";
+import { fetchJourneys, fetchLiftOutages, NoJourneyError, type TransitJourney, type TransportModes } from "@/lib/tfl";
+import { bestOf, buildTransitOption, loadTransitSafety, recommend, type Option, type Recommendation, type Tab, type TransitSafety } from "@/lib/transit";
 import NavigateScreen from "@/screens/Navigate";
 import RoutesScreen from "@/screens/Routes";
 import CommunityScreen from "@/screens/Community";
@@ -77,7 +79,21 @@ interface Ctx {
   selectVariant: (key: string) => void;
   scored: ScoredVariant[];
   choice: RouteChoice | null;
-  selected: ScoredVariant | null;
+  /** Walking route or public-transport option currently shown */
+  selected: Option | null;
+  /** Transport modes for this trip (chips in the search panel; defaults in Profile) */
+  tripModes: TransportModes;
+  setTripModes: (m: TransportModes) => void;
+  /** Public transport (TfL) for this trip */
+  transit: TransitState;
+  transitOptions: Record<"rail" | "bus", Option[]>;
+  /** Best option per tab and the one Movana recommends */
+  bestByTab: Partial<Record<Tab, Option | null>>;
+  recommendation: Recommendation | null;
+  tab: Tab;
+  /** Choose a tab; keepSelection keeps the chosen option (used when navigation starts) */
+  setTab: (t: Tab, keepSelection?: boolean) => void;
+  transitSafety: TransitSafety | null;
   prefs: ProfilePrefs;
   flags: NeedFlags;
   originPoint: LngLat | null;
@@ -87,6 +103,16 @@ interface Ctx {
   setNavSheet: (s: NavSheet) => void;
   resetDemo: () => void;
 }
+
+export interface TabStatus {
+  status: "off" | "loading" | "ready" | "none" | "error";
+  journeys: TransitJourney[];
+  /** TfL planned them as step-free (else Movana checks the stations) */
+  stepFree?: boolean;
+  message?: string;
+}
+export type TransitState = Record<"rail" | "bus", TabStatus>;
+const OFF: TabStatus = { status: "off", journeys: [] };
 
 const AppCtx = createContext<Ctx>(null as unknown as Ctx);
 export const useApp = () => useContext(AppCtx);
@@ -112,6 +138,12 @@ export default function App() {
     fallback: [firstJourney.fastest, firstJourney.safest],
     selectedKey: null,
   });
+  const [tripModes, setTripModes] = useState<TransportModes>(() => state.transportModes);
+  useEffect(() => setTripModes(state.transportModes), [state.transportModes]);
+  const [tabChoice, setTabChoice] = useState<Tab | null>(null);
+  const [transit, setTransit] = useState<TransitState>({ rail: OFF, bus: OFF });
+  const [transitSafety, setTransitSafety] = useState<TransitSafety | null>(null);
+  const [lifts, setLifts] = useState<Record<string, string>>({});
   const [graph, setGraph] = useState<WalkGraph | null>(null);
   const [graphError, setGraphError] = useState(false);
 
@@ -119,6 +151,7 @@ export default function App() {
     loadCamdenData()
       .then(({ datasets, spatial }) => setData({ datasets, spatial, streets: buildStreetIndex(datasets) }))
       .catch((e: Error) => setDataError(e.message));
+    loadTransitSafety().then(setTransitSafety);
     loadWalkGraph()
       .then(setGraph)
       .catch(() => setGraphError(true));
@@ -153,6 +186,7 @@ export default function App() {
 
   const setTrip = useCallback((from: PlacePoint | null, to: PlacePoint | null, variants?: RouteVariant[]) => {
     setTripIn({ from, to, fallback: variants?.length ? variants : undefined, selectedKey: null });
+    setTabChoice(null);
   }, []);
 
   const flags = useMemo(() => needFlags(state.needs, state.activeNeeds), [state.needs, state.activeNeeds]);
@@ -189,12 +223,92 @@ export default function App() {
   }, [data, trip.status, trip.variants, prefs, flags, state.reports, state.streetFlags, when]);
 
   const choice = useMemo(() => (scored.length ? chooseRoutes(scored) : null), [scored]);
-  const selected = useMemo(() => {
-    if (!choice) return null;
-    return scored.find((s) => s.key === trip.selectedKey) ?? choice.pick;
-  }, [choice, scored, trip.selectedKey]);
+
+  /* Public transport from TfL (live). "Leave now" is re-asked every 5 minutes. */
+  const tripStart = tripIn.from?.coords ?? originPoint;
+  const timeKey = tripTime.mode === "now" ? Math.floor(now.getTime() / 300_000) : tripTime.at.getTime();
+  const startKey = tripStart ? tripStart.join(",") : "";
+  const toKey = tripIn.to ? tripIn.to.coords.join(",") : "";
+  useEffect(() => {
+    if (!tripStart || !tripIn.to) {
+      setTransit({ rail: OFF, bus: OFF });
+      return;
+    }
+    let alive = true;
+    const at = tripTime.mode === "now" ? new Date() : tripTime.at;
+    const base = { from: tripStart, to: tripIn.to.coords, timeIs: tripTime.mode === "arrive" ? ("arrive" as const) : ("depart" as const), at, modes: tripModes, stepFree: prefs.stepFree };
+    const want = { rail: tripModes.tube || tripModes.overground || tripModes.rail, bus: tripModes.bus };
+    for (const only of ["rail", "bus"] as const) {
+      if (!want[only]) {
+        setTransit((t) => ({ ...t, [only]: OFF }));
+        continue;
+      }
+      setTransit((t) => ({ ...t, [only]: { status: "loading", journeys: t[only].journeys } }));
+      // Step-free needs: ask TfL for step-free journeys first; when TfL finds none, plan normally and
+      // Movana checks each station's step-free access instead
+      const plan = base.stepFree
+        ? fetchJourneys({ ...base, only }).then(
+            (journeys) => ({ journeys, stepFree: true }),
+            (e) => (e instanceof NoJourneyError ? fetchJourneys({ ...base, only, stepFree: false }).then((journeys) => ({ journeys, stepFree: false })) : Promise.reject(e)),
+          )
+        : fetchJourneys({ ...base, only }).then((journeys) => ({ journeys, stepFree: false }));
+      plan
+        .then(({ journeys, stepFree }) => alive && setTransit((t) => ({ ...t, [only]: journeys.length ? { status: "ready", journeys, stepFree } : { status: "none", journeys: [] } })))
+        .catch((e) => {
+          if (!alive) return;
+          const none = e instanceof NoJourneyError;
+          setTransit((t) => ({
+            ...t,
+            [only]: {
+              status: none ? "none" : "error",
+              journeys: [],
+              message: none ? "TfL found no journey for this trip" : "Live transit needs an internet connection to TfL",
+            },
+          }));
+        });
+    }
+    fetchLiftOutages().then((l) => alive && setLifts(l));
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [startKey, toKey, timeKey, tripTime.mode, tripModes, prefs.stepFree]);
+
+  const transitOptions = useMemo(() => {
+    const out: Record<"rail" | "bus", Option[]> = { rail: [], bus: [] };
+    if (!data) return out;
+    const deps = { graph, datasets: data.datasets, spatial: data.spatial, planCtx, prefs, flags, reports: state.reports, streetFlags: state.streetFlags, date: when, safety: transitSafety, lifts };
+    for (const tab of ["rail", "bus"] as const) {
+      if (transit[tab].status !== "ready") continue;
+      out[tab] = transit[tab].journeys.slice(0, 3).map((j, i) => buildTransitOption(j, tab, i, { ...deps, tflStepFree: !!transit[tab].stepFree, timeIs: tripTime.mode === "arrive" ? "arrive" : "depart" }));
+    }
+    return out;
+  }, [data, graph, planCtx, prefs, flags, state.reports, state.streetFlags, when, transitSafety, lifts, transit, tripTime.mode]);
+
+  const bestByTab = useMemo(() => {
+    const b: Partial<Record<Tab, Option | null>> = {};
+    if (tripModes.walk && choice) b.walk = choice.pick;
+    if (transitOptions.rail.length) b.rail = bestOf(transitOptions.rail, prefs);
+    if (transitOptions.bus.length) b.bus = bestOf(transitOptions.bus, prefs);
+    return b;
+  }, [tripModes.walk, choice, transitOptions, prefs]);
+  const recommendation = useMemo(() => recommend(bestByTab, prefs), [bestByTab, prefs]);
+  const tab: Tab = tabChoice && (tabChoice !== "walk" || tripModes.walk) ? tabChoice : (recommendation?.tab ?? "walk");
+
+  const selected = useMemo((): Option | null => {
+    if (tab === "walk") {
+      if (!choice) return null;
+      return scored.find((s) => s.key === trip.selectedKey) ?? choice.pick;
+    }
+    const opts = transitOptions[tab];
+    return opts.find((o) => o.key === trip.selectedKey) ?? bestByTab[tab] ?? null;
+  }, [tab, choice, scored, trip.selectedKey, transitOptions, bestByTab]);
 
   const selectVariant = useCallback((key: string) => setTripIn((t) => ({ ...t, selectedKey: key })), []);
+  const setTab = useCallback((t: Tab, keepSelection = false) => {
+    setTabChoice(t);
+    if (!keepSelection) setTripIn((x) => ({ ...x, selectedKey: null }));
+  }, []);
 
   const go = useCallback((s: Screen, sheet: NavSheet = null) => {
     setScreen(s);
@@ -221,6 +335,15 @@ export default function App() {
     scored,
     choice,
     selected,
+    tripModes,
+    setTripModes,
+    transit,
+    transitOptions,
+    bestByTab,
+    recommendation,
+    tab,
+    setTab,
+    transitSafety,
     prefs,
     flags,
     originPoint,

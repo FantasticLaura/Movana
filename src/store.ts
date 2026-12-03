@@ -1,3 +1,4 @@
+import { ALL_MODES, type TransportModes } from "@/lib/tfl";
 import { useCallback, useEffect, useState } from "react";
 import type { CommunityReport, JourneyFeedbackEntry } from "@/types/community";
 import type { LngLat, RouteVariant } from "@/types/safestride";
@@ -142,6 +143,8 @@ export interface AppState {
   navButtons: NavButton[];
   safety: SafetySettings;
   safetyCheckIn: SafetyCheckIn | null;
+  /** Default transport modes for new trips (Walk, Tube, Overground & Elizabeth line, National Rail, Bus) */
+  transportModes: TransportModes;
 }
 
 /** Demo defaults taken from the Movana design canvas. Everything is editable in the app. */
@@ -199,6 +202,7 @@ export const DEFAULT_STATE: AppState = {
   navButtons: ["report", "help", "layers", "followed", "share"],
   safety: { enabled: false, checkIn: true, bufferMin: 10, voice: true, vibrate: true, nightMap: "auto", holdSos: true },
   safetyCheckIn: null,
+  transportModes: { ...ALL_MODES },
 };
 
 const KEY = "movana-state-v1";
@@ -215,6 +219,7 @@ function load(): AppState {
       layers: { ...DEFAULT_STATE.layers, ...parsed.layers },
       profile: { ...DEFAULT_STATE.profile, ...parsed.profile },
       safety: { ...DEFAULT_STATE.safety, ...parsed.safety },
+      transportModes: { ...DEFAULT_STATE.transportModes, ...parsed.transportModes },
     };
   } catch {
     return DEFAULT_STATE;

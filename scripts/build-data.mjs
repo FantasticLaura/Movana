@@ -269,11 +269,14 @@ async function buildTransit() {
     const net = `${p.network ?? ""} ${p.station ?? ""} ${p.subway === "yes" ? "subway" : ""}`.toLowerCase();
     const kind = /underground|subway/.test(net) ? "tube" : /overground/.test(net) ? "overground" : "rail";
     const near = stations.find((s) => s.n === p.name && Math.hypot((s.c[0] - c[0]) * 0.62, s.c[1] - c[1]) < 0.0025);
+    // wheelchair = yes / limited / no (OpenStreetMap step-free access), used for step-free journeys
+    const w = ["yes", "limited", "no"].includes(p.wheelchair) ? p.wheelchair : undefined;
     if (near) {
       if (near.k === "rail" && kind !== "rail") near.k = kind;
+      if (!near.w && w) near.w = w;
       return;
     }
-    stations.push({ c, n: p.name, k: kind, l: p.line ?? undefined });
+    stations.push({ c, n: p.name, k: kind, l: p.line ?? undefined, w });
   });
   // a bus stop is often mapped twice (stop pole + platform); keep one per name/letter within 25 m
   const uniqStops = stops.filter((s, i) => stops.findIndex((o) => o.n === s.n && o.r === s.r && Math.hypot((o.c[0] - s.c[0]) * 0.62, o.c[1] - s.c[1]) < 0.00025) === i);

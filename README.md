@@ -43,6 +43,41 @@ Label fonts (Open Sans Semibold glyph ranges, from demotiles.maplibre.org) go in
 
     node scripts/pack-basemap.mjs
 
+## Public transport (Tube, trains, buses)
+
+Movana compares walking with public transport and recommends one option for your needs.
+
+- **Choose how you travel**, like Citymapper or Google Maps: Walk, Tube, Overground & Elizabeth line,
+  National Rail, Bus. Defaults in Profile → *Ways to travel*, per trip in search.
+- **Tabs** on the route card (Walk · Tube & rail · Bus) show the best option of each; ★ marks Movana's pick,
+  with the reason (time, walking distance, lighting, step-free access, recorded crime at stops/stations).
+- **Live journeys** from the TfL Journey Planner (`api.tfl.gov.uk`, `src/lib/tfl.ts`): lines, times, stops,
+  disruptions and live lift outages. Works without a key at low volume; for a public release register a free
+  app key at api-portal.tfl.gov.uk and add `app_key` to the requests.
+- **Walking parts** of each journey are re-planned with Movana's own router and scored like walking routes.
+- **Step-free:** Movana first asks TfL for step-free journeys. TfL often finds none (even for buses), so Movana
+  then plans normally and checks each station's step-free access from OpenStreetMap (`wheelchair` tag in
+  `public/data/transit.json`); London buses are low-floor with a ramp. The app says which check was used.
+- **How options are compared** (`optionCost` in `src/lib/transit.ts`): door-to-door minutes including the wait,
+  + walking minutes weighted by how unsafe that walking is (3× with Night-safe), + a few minutes for stations
+  or stops with more recorded crime, + 2 min per boarding; options that fail a need go last.
+- Without internet (or if the preview blocks TfL), the transit tabs say so and walking works as before.
+
+### Incident data (`public/data/transit-safety.json`)
+
+Built by `NODE_USE_ENV_PROXY=1 node scripts/build-transit-safety.mjs` from data.police.uk (Open Government
+Licence). Only **crimes against people** are counted: violence and sexual offences, robbery, theft from the
+person, public order, weapons.
+
+- **Stations:** British Transport Police records, matched to stations by name. BTP stopped publishing on
+  police.uk after **January 2025**, so stations use Feb 2024 – Jan 2025, the latest available.
+- **Bus stops:** Metropolitan Police records within 150 m of each stop, latest 12 months.
+- Each place is banded *lower than most / about average / higher than most* compared with the other
+  stations or stops on the map. police.uk locations are approximate.
+- **TfL bus safety data** (incidents per bus route): tfl.gov.uk blocks scripted downloads, so download the
+  spreadsheet in a browser, save it as CSV and run the script with `--bus-safety file.csv`; bus routes then
+  show their incident counts too.
+
 ## Emergency safety tracking (opt-in)
 
 Off by default; switch it on in **Profile → Emergency safety tracking**. When on, Navigate adds:

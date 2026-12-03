@@ -3,10 +3,12 @@ import { useApp } from "@/App";
 import InsightsSheet, { GardenCard, WeekCard } from "@/screens/Insights";
 import { NAV_BUTTONS, type Contact, type Profile } from "@/store";
 import type { TravelMode } from "@/types/community";
+import { MODE_LABEL } from "@/lib/tfl";
+import { TripModeChips } from "@/screens/Navigate";
 import { C, FONT, Sheet, chip, inputStyle, outlineBtn, primaryBtn } from "@/ui";
 
 const shadow = "0 2px 10px rgba(24,48,42,.1)";
-type SheetId = null | "edit" | "needs" | "stats" | "contacts" | "support" | "buttons" | "safety";
+type SheetId = null | "edit" | "needs" | "stats" | "contacts" | "support" | "buttons" | "safety" | "modes";
 
 function readImage(f: File, max: number, cb: (url: string) => void) {
   const img = new Image();
@@ -276,6 +278,14 @@ export default function ProfileScreen() {
               `${state.navButtons.length} of ${NAV_BUTTONS.length} shown on the map`,
               () => setSheet("buttons"),
             )}
+            {row(
+              C.paleBlue,
+              C.blueDeep,
+              '<circle cx="12" cy="12" r="6.5"/><path d="M2.5 12h19"/>',
+              "Ways to travel",
+              (["walk", "tube", "overground", "rail", "bus"] as const).filter((m) => state.transportModes[m]).map((m) => MODE_LABEL[m]).join(", "),
+              () => setSheet("modes"),
+            )}
             {row("#FBE6DE", C.terracotta, '<circle cx="9" cy="8" r="3"/><path d="M3 20c0-3 3-5 6-5s6 2 6 5"/><path d="M17 8h4M19 6v4"/>', "Help contacts", "Who gets alerted for help", () =>
               setSheet("contacts"),
             )}
@@ -296,6 +306,20 @@ export default function ProfileScreen() {
       {sheet === "contacts" && <ContactsSheet onClose={() => setSheet(null)} />}
       {sheet === "support" && <SupportSheet onClose={() => setSheet(null)} />}
       {sheet === "buttons" && <NavButtonsSheet onClose={() => setSheet(null)} />}
+      {sheet === "modes" && (
+        <Sheet top={220} label="Ways to travel" onClose={() => setSheet(null)}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span style={{ fontSize: 24, fontWeight: 800, color: C.forest }}>Ways to travel</span>
+            <button onClick={() => setSheet(null)} style={{ height: 44, border: 0, background: "none", color: C.blueDeep, font: `800 15px ${FONT}`, cursor: "pointer" }}>
+              Done
+            </button>
+          </div>
+          <span style={{ fontSize: 14, fontWeight: 600, color: C.muted }}>
+            Movana compares walking with the Tube, trains and buses you allow here, and recommends one for your needs. You can change them for a single trip in search. Times and lines come live from TfL.
+          </span>
+          <TripModeChips label="Use by default" value={state.transportModes} onChange={(v) => update((s) => ({ ...s, transportModes: v }))} />
+        </Sheet>
+      )}
       {sheet === "safety" && <SafetySheet onClose={() => setSheet(null)} onContacts={() => setSheet("contacts")} />}
     </>
   );

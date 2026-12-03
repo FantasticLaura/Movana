@@ -226,3 +226,10 @@ export function nextManeuver(
   const last = steps[steps.length - 1]!;
   return { instruction: last.instruction, inM: Math.max(0, totalM - done), index: steps.length - 1 };
 }
+
+/** Length of a polyline in metres */
+export function lineLengthM(coords: LngLat[]): number {
+  let m = 0;
+  for (let i = 1; i < coords.length; i++) m += distM(coords[i - 1]!, coords[i]!);
+  return m;
+}

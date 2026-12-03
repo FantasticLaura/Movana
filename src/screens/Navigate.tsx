@@ -28,6 +28,8 @@ import type { HavenLayer, Layers, PlacePoint } from "@/store";
 import { TagPicker } from "@/screens/Group";
 import { C, FONT, Icon, PIN, Sheet, TILES, chip, inputStyle, outlineBtn, pinHtml, primaryBtn, type TileId } from "@/ui";
 import { MAP_ICONS, svgUri, type MapIconId } from "@/mapIcons";
+import { legColour, MODE_LABEL, type TransitLeg, type TransportMode } from "@/lib/tfl";
+import { monthLabel, type Option, type Tab } from "@/lib/transit";
 
 export type MovanaReport = CommunityReport & { movanaType?: TileId };
 
@@ -135,9 +137,21 @@ export default function NavigateScreen() {
       return out;
     }
     if (guidance) return [];
+    // Public transport: walking parts in Movana blue, rides in the TfL line colour
+    if (selected.transit)
+      return selected.transit.legs.map((l, i) => ({ id: `${selected.key}-${i}`, coords: l.coords, color: l.leg.kind === "walk" ? C.blue : legColour(l.leg), primary: true }));
     // Fastest vs safest: both drawn, the chosen one in Movana blue (tap a line to choose it)
     return choice.all.map((v) => ({ id: v.key, coords: v.route.coordinates, color: v === selected ? C.blue : ROUTE_COLORS.notRec, primary: v === selected }));
   }, [choice, selected, navSheet, guidance]);
+  const stopPins: MapPin[] = useMemo(() => {
+    if (!selected?.transit || guidance) return [];
+    return selected.transit.legs
+      .filter((l) => l.leg.kind !== "walk")
+      .flatMap((l, i) => [
+        { id: `board-${i}`, coords: l.leg.from.c, kind: l.leg.kind === "bus" ? "busstop" : "station", small: true, label: `${l.leg.kind === "bus" ? `Bus ${l.leg.line}` : l.leg.line} · ${formatClock(l.leg.dep)}`, title: l.leg.from.name, detail: `Board: ${l.leg.summary}` },
+        { id: `alight-${i}`, coords: l.leg.to.c, kind: l.leg.kind === "bus" ? "busstop" : "station", small: true, title: l.leg.to.name, detail: "Get off here" },
+      ]);
+  }, [selected, guidance]);
 
   const pins: MapPin[] = useMemo(() => {
     if (!data) return [];
@@ -162,7 +176,8 @@ export default function NavigateScreen() {
     return out;
   }, [data, selected, state.reports, state.layers, app.prefs.stepFree, guidance]);
 
-  const fitKey = `${trip.from?.name}|${trip.to?.name}|${trip.variants.length}|${trip.status}|${navSheet === "needs"}`;
+  const allPins = useMemo(() => (stopPins.length ? [...stopPins, ...pins] : pins), [stopPins, pins]);
+  const fitKey = `${trip.from?.name}|${trip.to?.name}|${trip.variants.length}|${trip.status}|${navSheet === "needs"}|${app.tab}|${selected?.transit ? selected.key : ""}`;
 
   /* navigation (Start): follows your live location along the route, re-planning if you leave it */
   const [locIssue, setLocIssue] = useState<null | "blocked" | "outside">(null);
@@ -202,6 +217,9 @@ export default function NavigateScreen() {
       app.setTrip({ name: "My location", coords: here }, trip.to);
       lastReroute.current = Date.now();
     }
+    // Keep the mode you started with (Walk / Tube & rail / Bus) for the whole trip
+    app.setTab(app.tab, true);
+    if (selected.transit) app.selectVariant(selected.key);
     const to = trip.to;
     setGpsWalker(here);
     setWalkT(0);
@@ -219,7 +237,8 @@ export default function NavigateScreen() {
         if (distM(c, to.coords) < 30) return arrive(v);
         const pr = progressAlongLine(v.route.coordinates, c);
         // Off the route by more than 50 m: re-plan from here (at most every 20 s)
-        if (pr.offM > 50 && Date.now() - lastReroute.current > 20_000) {
+        // (Public transport: no automatic re-plan; GPS is unreliable underground and on buses)
+        if (pr.offM > 50 && !v.transit && Date.now() - lastReroute.current > 20_000) {
           lastReroute.current = Date.now();
           rerouteFrom.current = c;
           app.setTrip({ name: "My location", coords: c }, to);
@@ -379,7 +398,7 @@ export default function NavigateScreen() {
         walker={walker}
         guidance={guidance ? (guidance.path?.coordinates ?? guidance.g.coordinates) : null}
         onRouteClick={(id) => app.selectVariant(id)}
-        pins={pins}
+        pins={allPins}
         fitKey={fitKey}
         padding={navSheet === "needs" ? { top: 120, bottom: 600 } : { top: 230, bottom: 420 }}
         date={now}
@@ -617,7 +636,7 @@ function RouteSheet({
   onSave: () => void;
   onOpenNeeds: () => void;
 }) {
-  const { trip, selected, choice, state, flags, prefs, now, selectVariant, tripTime } = useApp();
+  const { trip, selected, choice, state, flags, prefs, now, selectVariant, tripTime, tab, transitOptions } = useApp();
   const [size, setSize] = useState<SheetSize>("mid");
   const expanded = size === "full";
   // Report the sheet's height so the quick-action row sits just above it (hidden when fully expanded)
@@ -642,7 +661,7 @@ function RouteSheet({
   );
   const setExpanded = (v: boolean | ((x: boolean) => boolean)) => setSize((cur) => ((typeof v === "function" ? v(cur === "full") : v) ? "full" : "mid"));
   const drag = useRef<{ y: number; moved: boolean } | null>(null);
-  const notes = useMemo(() => (choice && selected ? routeNotes(choice.all, selected) : []), [choice, selected]);
+  const notes = useMemo(() => (choice && selected && !selected.transit ? routeNotes(choice.all, selected) : []), [choice, selected]);
   const sheet: React.CSSProperties = {
     position: "absolute",
     left: 0,
@@ -687,7 +706,17 @@ function RouteSheet({
       <span style={{ width: 44, height: 5, borderRadius: 3, background: C.chipLine }} />
     </button>
   );
-  if (trip.status === "loading" || trip.status === "idle" || trip.status === "error" || !selected || !choice) {
+  const tabs = !navigating && trip.to && <ModeTabs />;
+  if (tab !== "walk" && !selected && trip.to) {
+    return (
+      <div ref={measure} style={{ ...sheet, top: undefined, height: "min(312px, calc(100% - 200px))" }}>
+        {handle}
+        {tabs}
+        <TransitStatus tab={tab} />
+      </div>
+    );
+  }
+  if (trip.status === "loading" || trip.status === "idle" || trip.status === "error" || !selected || (!selected.transit && !choice)) {
     return (
       <div ref={measure} style={{ ...sheet, top: undefined, height: "min(312px, calc(100% - 200px))" }}>
         <div style={{ alignSelf: "center", width: 44, height: 5, borderRadius: 3, background: C.chipLine }} />
@@ -702,9 +731,12 @@ function RouteSheet({
   }
   const remaining = walkT !== null ? Math.max(1, Math.round(selected.analysis.durationMin * (1 - walkT))) : selected.analysis.durationMin;
   const durMs = (navigating ? remaining : selected.analysis.durationMin) * 60_000;
-  const planned = !navigating && tripTime.mode !== "now";
-  const leave = planned ? (tripTime.mode === "depart" ? tripTime.at : new Date(tripTime.at.getTime() - durMs)) : now;
-  const arrive = planned && tripTime.mode === "arrive" ? tripTime.at : new Date(leave.getTime() + durMs);
+  const tr = selected.transit ?? null;
+  // Public transport: TfL's timetable gives the leave and arrive times
+  const planned = !navigating && (tripTime.mode !== "now" || (!!tr && tr.journey.dep.getTime() - now.getTime() > 90_000));
+  const leave = tr && !navigating ? tr.journey.dep : planned ? (tripTime.mode === "depart" ? tripTime.at : new Date(tripTime.at.getTime() - durMs)) : now;
+  const arrive = tr && !navigating ? tr.journey.arr : planned && tripTime.mode === "arrive" ? tripTime.at : new Date(leave.getTime() + durMs);
+  const distLabel = tr ? `${formatDistance(tr.walkM)} walking` : formatDistance(walkT !== null ? selected.route.distanceM * (1 - walkT) : selected.route.distanceM);
   // Next direction: the first manoeuvre ahead of where you are on the route
   const nm = navigating ? nextManeuver(selected.route.steps, selected.route.distanceM, walkT ?? 0) : null;
   const nextText = nm ? (nm.inM > 5 ? `In ${formatDistance(nm.inM)}: ${nm.instruction}` : nm.instruction) : (selected.route.steps[0]?.instruction ?? "Follow the route");
@@ -729,7 +761,7 @@ function RouteSheet({
           <span style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
             <span style={{ fontSize: 26, fontWeight: 800, color: C.green }}>{remaining} min</span>
             <span style={{ fontSize: 14, fontWeight: 700, color: C.muted }}>
-              {formatDistance(selected.route.distanceM * (1 - (walkT ?? 0)))} · arrive {formatClock(arrive)}
+              {tr ? distLabel : formatDistance(selected.route.distanceM * (1 - (walkT ?? 0)))} · arrive {formatClock(arrive)}
               {live ? " · live" : ""}
             </span>
           </span>
@@ -748,8 +780,8 @@ function RouteSheet({
       </div>
     );
   }
-  const fastestV = choice.fastest;
-  const safestV = choice.all.find((v) => v.key === "safest") ?? null;
+  const fastestV = choice?.fastest ?? selected;
+  const safestV = choice?.all.find((v) => v.key === "safest") ?? null;
   const both = !safestV;
   const extraMin = Math.round((selected.route.durationS - fastestV.route.durationS) / 60);
   const switchChip = (v: ScoredVariant, label: string) => (
@@ -765,6 +797,24 @@ function RouteSheet({
   return (
     <div ref={measure} style={sheet}>
       {handle}
+      {tabs}
+      {!navigating && <Recommended />}
+      {tr ? (
+        transitOptions[tr.tab].length > 1 && !navigating && (
+          <div className="noscrollbar" style={{ display: "flex", gap: 8, flex: "none", overflowX: "auto", margin: "0 -20px", padding: "0 20px" }}>
+            {transitOptions[tr.tab].map((o) => (
+              <button
+                key={o.key}
+                aria-pressed={o === selected}
+                onClick={() => selectVariant(o.key)}
+                style={{ ...chip(o === selected, "blue"), height: 36, fontSize: 13, boxShadow: "none", flex: "none", padding: "0 12px" }}
+              >
+                {formatClock(o.transit!.journey.dep)} · {o.analysis.durationMin} min{o.transit!.changes ? ` · ${o.transit!.changes} change${o.transit!.changes > 1 ? "s" : ""}` : ""}
+              </button>
+            ))}
+          </div>
+        )
+      ) : (
       <div style={{ display: "flex", gap: 8, flex: "none" }}>
         {both ? (
           <span style={{ ...chip(true, "green"), height: 36, fontSize: 13, boxShadow: "none", flex: 1, justifyContent: "center", display: "inline-flex", alignItems: "center" }}>Fastest and safest for you · {fastestV.analysis.durationMin} min</span>
@@ -772,17 +822,19 @@ function RouteSheet({
           [switchChip(fastestV, "Fastest"), switchChip(safestV, "Safest for you")]
         )}
       </div>
+      )}
       {safetyRow}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flex: "none" }}>
-        <span style={{ fontSize: 32, fontWeight: 800, color: C.green }}>{remaining} min</span>
-        <span style={{ fontSize: 15, fontWeight: 700, color: C.muted }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10, flex: "none" }}>
+        <span style={{ fontSize: 32, fontWeight: 800, color: C.green, whiteSpace: "nowrap", flex: "none" }}>{remaining} min</span>
+        <span style={{ fontSize: 15, fontWeight: 700, color: C.muted, textAlign: "right" }}>
           {planned ? `leave ${formatClock(leave)} · ` : ""}
-          {formatDistance(walkT !== null ? selected.route.distanceM * (1 - walkT) : selected.route.distanceM)} · arrive {formatClock(arrive)}
+          {distLabel} · arrive {formatClock(arrive)}
         </span>
       </div>
+      {tr && <LegStrip legs={tr.journey.legs} />}
       <button onClick={onOpenNeeds} style={{ border: 0, background: "none", padding: 0, textAlign: "left", fontSize: 14, fontWeight: 700, color: C.blueDeep, font: `700 14px ${FONT}`, cursor: "pointer", flex: "none" }}>
         {needsSummary(state.needs, state.activeNeeds, flags)}
-        {selected.failsNeeds && <span style={{ color: C.terracotta }}> · {selected.failReason === "steps" ? "no step-free way found" : "uses a street you blocked"}</span>}
+        {selected.failsNeeds && <span style={{ color: C.terracotta }}> · {selected.failReason === "steps" ? "no step-free way found" : selected.failReason === "lift" ? "a lift on this journey is out of order" : selected.failReason === "station" ? "a station on this journey isn't step-free" : "uses a street you blocked"}</span>}
       </button>
       {!expanded &&
         notes.slice(0, 1).map((n, i) => (
@@ -800,7 +852,8 @@ function RouteSheet({
       )}
       {expanded && (
         <div className="noscrollbar" style={{ flex: 1, minHeight: 0, overflowY: "auto", display: "flex", flexDirection: "column", gap: 14, margin: "0 -20px", padding: "0 20px" }}>
-          <Section title="Trip">
+          {tr && <TransitDetails option={selected} />}
+          {!tr && <Section title="Trip">
             <InfoGrid
               items={[
                 ...(planned ? ([["Leave", formatClock(leave)]] as [string, string][]) : []),
@@ -810,8 +863,8 @@ function RouteSheet({
                 ["vs fastest", extraMin > 0 ? `+${extraMin} min` : "Fastest"],
               ]}
             />
-          </Section>
-          <Section title="How it matches your preferences">
+          </Section>}
+          {!tr && choice && <Section title="How it matches your preferences">
             {preferenceMatch(selected, choice, prefs, flags, state.needs, state.activeNeeds).map((r, i) => (
               <div key={i} style={{ display: "flex", gap: 10, alignItems: "flex-start", fontSize: 14 }}>
                 <span aria-hidden="true" style={{ flex: "none", width: 24, height: 24, borderRadius: 12, marginTop: 1, background: r.ok === true ? C.paleGreen : r.ok === false ? "#FBE6DE" : C.land, color: r.ok === true ? C.green : r.ok === false ? C.terracotta : C.muted, display: "flex", alignItems: "center", justifyContent: "center", font: `800 13px ${FONT}` }}>
@@ -823,7 +876,7 @@ function RouteSheet({
                 </span>
               </div>
             ))}
-          </Section>
+          </Section>}
           {notes.length > 0 && (
             <Section title="On this route">
               {notes.map((n, i) => (
@@ -849,7 +902,9 @@ function RouteSheet({
             </Section>
           )}
           <span style={{ fontSize: 12, fontWeight: 600, color: C.muted, paddingBottom: 4 }}>
-            Routes use OpenStreetMap paths, Camden street lights, Met Police crime data, Safe Havens and community reports.
+            {tr
+              ? "Times, lines and step-free access: TfL Journey Planner (live). Walking parts: Movana's router on OpenStreetMap paths, Camden street lights, Met Police crime data and community reports."
+              : "Routes use OpenStreetMap paths, Camden street lights, Met Police crime data, Safe Havens and community reports."}
           </span>
         </div>
       )}
@@ -885,6 +940,277 @@ function RouteSheet({
         <button onClick={onSave} style={{ ...outlineBtn(52), flex: 1, fontSize: 16 }}>
           Save
         </button>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Public transport: mode tabs, recommendation, journey and safety      */
+/* ------------------------------------------------------------------ */
+
+const TAB_LABEL: Record<Tab, string> = { walk: "Walk", rail: "Tube & rail", bus: "Bus" };
+const TAB_ICON: Record<Tab, string> = { walk: "walk", rail: "tube", bus: "bus" };
+
+function ModeTabs() {
+  const { tab, setTab, tripModes, bestByTab, transit, recommendation } = useApp();
+  const tabs: Tab[] = [];
+  if (tripModes.walk) tabs.push("walk");
+  if (tripModes.tube || tripModes.overground || tripModes.rail) tabs.push("rail");
+  if (tripModes.bus) tabs.push("bus");
+  if (tabs.length < 2 && tab === tabs[0]) return null;
+  return (
+    <div role="tablist" aria-label="Ways to travel" style={{ display: "flex", gap: 6, flex: "none" }}>
+      {tabs.map((t) => {
+        const on = t === tab;
+        const best = bestByTab[t];
+        const st = t === "walk" ? null : transit[t].status;
+        const sub = best ? `${best.analysis.durationMin} min` : st === "loading" ? "…" : st === "none" ? "none" : st === "error" ? "offline" : "–";
+        const rec = recommendation?.tab === t;
+        return (
+          <button
+            key={t}
+            role="tab"
+            aria-selected={on}
+            onClick={() => setTab(t)}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              height: 52,
+              borderRadius: 16,
+              border: on ? 0 : `1.5px solid ${C.chipLine}`,
+              background: on ? C.forest : "#fff",
+              color: on ? "#fff" : C.forest,
+              font: `800 13px ${FONT}`,
+              cursor: "pointer",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 1,
+              position: "relative",
+              padding: "0 4px",
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5, whiteSpace: "nowrap" }}>
+              <Icon name={TAB_ICON[t]} size={15} color={on ? "#fff" : C.forest} />
+              {TAB_LABEL[t]}
+            </span>
+            <span style={{ fontSize: 12, fontWeight: 700, opacity: 0.85 }}>{sub}</span>
+            {rec && (
+              <span aria-label="Recommended" style={{ position: "absolute", top: -7, right: 6, height: 16, padding: "0 6px", borderRadius: 8, background: C.amber, color: C.ink, font: `800 10px ${FONT}`, display: "inline-flex", alignItems: "center" }}>
+                ★ For you
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function Recommended() {
+  const { recommendation, tab, setTab } = useApp();
+  if (!recommendation) return null;
+  const here = recommendation.tab === tab;
+  return (
+    <div style={{ display: "flex", gap: 8, alignItems: "flex-start", background: here ? C.paleGreen : C.sand, borderRadius: 14, padding: "8px 12px", flex: "none", font: `700 13px ${FONT}`, color: C.ink }}>
+      <span aria-hidden style={{ color: C.green, fontWeight: 800 }}>★</span>
+      <span style={{ flex: 1, minWidth: 0 }}>
+        <b style={{ color: C.green }}>{here ? "Recommended for you" : `Movana recommends ${TAB_LABEL[recommendation.tab]}`}</b>
+        {": "}
+        {recommendation.reason}.
+      </span>
+      {!here && (
+        <button onClick={() => setTab(recommendation.tab)} style={{ flex: "none", border: 0, background: "none", padding: 0, font: `800 13px ${FONT}`, color: C.blueDeep, cursor: "pointer" }}>
+          Show
+        </button>
+      )}
+    </div>
+  );
+}
+
+function TransitStatus({ tab }: { tab: Tab }) {
+  const { transit } = useApp();
+  if (tab === "walk") return null;
+  const st = transit[tab];
+  const text =
+    st.status === "loading"
+      ? "Asking TfL for live journeys…"
+      : st.status === "none"
+        ? (st.message ?? "TfL found no journey for this trip")
+        : st.status === "error"
+          ? `${st.message ?? "Couldn't reach TfL"}. Walking routes still work offline.`
+          : st.status === "off"
+            ? "This mode is switched off. Turn it on with the travel chips in search."
+            : "No journey found.";
+  return (
+    <div role="status" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      <span style={{ fontSize: 18, fontWeight: 800, color: st.status === "loading" ? C.green : C.forest }}>{TAB_LABEL[tab]}</span>
+      <span style={{ fontSize: 14, fontWeight: 700, color: C.muted }}>{text}</span>
+    </div>
+  );
+}
+
+/** Walk 6 › Northern › Walk 4: badges in TfL colours */
+function LegStrip({ legs }: { legs: TransitLeg[] }) {
+  return (
+    <div aria-label="Journey legs" style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap", flex: "none" }}>
+      {legs.map((l, i) => (
+        <span key={i} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+          {i > 0 && <span aria-hidden style={{ color: C.muted, fontWeight: 800 }}>›</span>}
+          {l.kind === "walk" ? (
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 2, font: `800 13px ${FONT}`, color: C.muted }}>
+              <Icon name="walk" size={16} color={C.muted} />
+              {l.durationMin}
+            </span>
+          ) : (
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                height: 24,
+                padding: "0 8px",
+                borderRadius: l.kind === "bus" ? 4 : 12,
+                background: legColour(l),
+                color: "#fff",
+                font: `800 12px ${FONT}`,
+              }}
+            >
+              <Icon name={l.kind === "bus" ? "bus" : "tube"} size={13} color="#fff" />
+              {l.line || "Train"}
+            </span>
+          )}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+const BAND_STYLE = {
+  low: { bg: C.paleGreen, fg: C.green, label: "lower than most" },
+  medium: { bg: C.sand, fg: "#8A6512", label: "about average" },
+  high: { bg: "#FBE6DE", fg: C.terracotta, label: "higher than most" },
+} as const;
+
+function TransitDetails({ option }: { option: Option }) {
+  const { transitSafety } = useApp();
+  const tr = option.transit!;
+  return (
+    <>
+      <Section title="Journey">
+        <ol style={{ margin: 0, padding: 0, listStyle: "none", display: "flex", flexDirection: "column" }}>
+          {tr.journey.legs.map((l, i) => (
+            <li key={i} style={{ display: "flex", gap: 10, padding: "9px 0", borderTop: i ? `1px solid ${C.line}` : 0, fontSize: 14 }}>
+              <span style={{ flex: "none", width: 44, fontWeight: 800, color: C.muted }}>{formatClock(l.dep)}</span>
+              <span style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                <span style={{ fontWeight: 800, color: l.kind === "walk" ? C.ink : legColour(l) === "#000000" ? C.ink : legColour(l) }}>
+                  {l.kind === "walk" ? `Walk to ${l.to.name}` : l.summary}
+                </span>
+                <span style={{ fontWeight: 600, color: C.muted, fontSize: 13 }}>
+                  {l.kind === "walk"
+                    ? `${l.durationMin} min${tr.legs[i]?.walk ? ` · ${formatDistance(tr.legs[i]!.walk!.route.distanceM)} on Movana's route for you` : ""}`
+                    : `${l.detailed ? `${l.detailed} · ` : ""}${l.stops} stop${l.stops === 1 ? "" : "s"} · ${l.durationMin} min · get off at ${l.to.name}`}
+                </span>
+                {l.disruptions.map((d, k) => (
+                  <span key={k} style={{ fontWeight: 700, color: C.terracotta, fontSize: 12 }}>
+                    ⚠ {d}
+                  </span>
+                ))}
+              </span>
+            </li>
+          ))}
+          <li style={{ display: "flex", gap: 10, padding: "9px 0", borderTop: `1px solid ${C.line}`, fontSize: 14 }}>
+            <span style={{ flex: "none", width: 44, fontWeight: 800, color: C.muted }}>{formatClock(tr.journey.arr)}</span>
+            <span style={{ fontWeight: 800, color: C.green }}>Arrive</span>
+          </li>
+        </ol>
+      </Section>
+      <Section title="Safety on this route">
+        {tr.places.map((p) => {
+          const b = BAND_STYLE[p.band];
+          return (
+            <div key={p.name} style={{ display: "flex", gap: 10, alignItems: "flex-start", fontSize: 14 }}>
+              <span aria-hidden style={{ flex: "none", width: 28, height: 28, borderRadius: 14, background: b.bg, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                <Icon name={p.kind === "stop" ? "bus" : "tube"} size={16} color={b.fg} />
+              </span>
+              <span style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+                <span style={{ fontWeight: 800, color: C.ink }}>
+                  {p.name}: <span style={{ color: b.fg }}>{p.count} crime{p.count === 1 ? "" : "s"} against people</span> ({b.label} {p.kind === "stop" ? "stops" : "stations"} nearby)
+                </span>
+                <span style={{ fontWeight: 600, color: C.muted, fontSize: 12 }}>
+                  {p.kind === "station" ? "At the station, British Transport Police" : `Within ${transitSafety?.stops.radiusM ?? 150} m of the stop, Metropolitan Police`}, {p.period}
+                  {p.top ? ` · mostly ${p.top}` : ""}
+                </span>
+              </span>
+            </div>
+          );
+        })}
+        {tr.busRoutes.map((b) => (
+          <div key={b.line} style={{ fontSize: 14, fontWeight: 700, color: C.ink }}>
+            Bus {b.line}: {b.n} incident{b.n === 1 ? "" : "s"} reported to TfL ({BAND_STYLE[b.band].label} bus routes){transitSafety?.busRoutes ? `, ${transitSafety.busRoutes.period}` : ""}
+          </div>
+        ))}
+        {tr.stepFreeBy && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 14 }}>
+            <span style={{ fontWeight: 800, color: C.ink }}>
+              Step-free access{tr.stepFreeBy === "tfl" ? ": planned step-free by TfL" : ""}
+            </span>
+            {tr.access.map((a) => (
+              <span key={a.name} style={{ fontWeight: 700, color: a.w === "yes" ? C.green : a.w === "no" ? C.terracotta : "#8A6512" }}>
+                {a.w === "yes" ? "✓" : a.w === "no" ? "✕" : "?"} {a.name}: {a.w === "yes" ? "step-free" : a.w === "limited" ? "limited step-free access" : a.w === "no" ? "not step-free" : "step-free access unknown"}
+              </span>
+            ))}
+            {tr.journey.legs.some((l) => l.kind === "bus") && <span style={{ fontWeight: 700, color: C.green }}>✓ London buses are low-floor with a ramp</span>}
+            {tr.stepFreeBy === "movana" && (
+              <span style={{ fontSize: 12, fontWeight: 600, color: C.muted }}>TfL's step-free planner found no journey here, so Movana checked the stations with OpenStreetMap data. Check TfL before you travel.</span>
+            )}
+          </div>
+        )}
+        {tr.lifts.map((m, i) => (
+          <div key={i} role="alert" style={{ fontSize: 13, fontWeight: 700, color: C.terracotta, background: "#FBE6DE", borderRadius: 12, padding: "8px 10px" }}>
+            Live from TfL: {m}
+          </div>
+        ))}
+        {option.analysis.distanceM > 0 && (
+          <div style={{ fontSize: 14, fontWeight: 700, color: C.ink }}>
+            Walking parts: {option.analysis.wellLitPct}% well lit{option.hasSteps ? ", some steps" : ""}
+            {option.analysis.openHavensNearby > 0 ? `, ${option.analysis.openHavensNearby} Safe Haven${option.analysis.openHavensNearby === 1 ? "" : "s"} open nearby` : ""}
+          </div>
+        )}
+        {!tr.places.length && !transitSafety && <span style={{ fontSize: 13, fontWeight: 600, color: C.muted }}>Station and stop crime data isn't available offline.</span>}
+        <span style={{ fontSize: 12, fontWeight: 600, color: C.muted }}>
+          Crimes against people = violence and sexual offences, robbery, theft from the person, public order and weapons, as recorded by the police (data.police.uk; locations are approximate). British Transport Police data on police.uk ends in{" "}
+          {transitSafety ? monthLabel(transitSafety.stations.months[1]) : "January 2025"}, so station figures are the latest available.
+          {!transitSafety?.busRoutes && " Bus-route incident data from TfL isn't loaded yet."}
+        </span>
+      </Section>
+    </>
+  );
+}
+
+/* Travel by: Walk, Tube, Overground & Elizabeth line, National Rail, Bus (like Citymapper / Google Maps) */
+export function TripModeChips({ value, onChange, label = "Travel by" }: { value: Record<TransportMode, boolean>; onChange: (v: Record<TransportMode, boolean>) => void; label?: string }) {
+  const modes: TransportMode[] = ["walk", "tube", "overground", "rail", "bus"];
+  const count = modes.filter((m) => value[m]).length;
+  return (
+    <div role="group" aria-label={label} style={{ display: "flex", flexDirection: "column", gap: 6, flex: "none" }}>
+      <span style={{ font: `800 12px ${FONT}`, color: C.muted }}>{label}</span>
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+        {modes.map((m) => (
+          <button
+            key={m}
+            aria-pressed={value[m]}
+            disabled={value[m] && count === 1}
+            title={value[m] && count === 1 ? "Keep at least one way to travel" : undefined}
+            onClick={() => onChange({ ...value, [m]: !value[m] })}
+            style={{ ...chip(value[m]), height: 34, fontSize: 12, boxShadow: "none", padding: "0 11px", display: "inline-flex", alignItems: "center", gap: 5 }}
+          >
+            <Icon name={m === "walk" ? "walk" : m === "bus" ? "bus" : "tube"} size={14} color={value[m] ? "#fff" : C.blueDeep} />
+            {MODE_LABEL[m]}
+          </button>
+        ))}
       </div>
     </div>
   );
@@ -1119,6 +1445,7 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
           </button>
         </div>
         <TripTimePicker />
+        <TripModeChips value={app.tripModes} onChange={app.setTripModes} />
         <label>
           <span style={{ position: "absolute", left: -9999 }}>{mode === "from" ? "Start" : "Destination"}</span>
           <input ref={inputRef} value={q} onChange={(e) => setQ(e.target.value)} placeholder={mode === "from" ? "Start: any place in Camden" : "Where to? Any place in Camden"} style={inputStyle} />
@@ -1651,6 +1978,10 @@ function MapKey() {
     ["Routes", line(ROUTE_COLORS.pick, 8), "Selected route"],
     ["", line(ROUTE_COLORS.alt), "Other option"],
     ["", line(ROUTE_COLORS.notRec), "Not recommended for you"],
+    ["", line("#000000", 6), "Tube ride (in the line's colour, e.g. Northern)"],
+    ["", line("#DC241F", 6), "Bus ride"],
+    ["", pin("station"), "Where you board or get off a train"],
+    ["", pin("busstop"), "Where you board or get off a bus"],
     ["", <svg width={30} height={14} aria-hidden><defs><linearGradient id="gk" gradientUnits="userSpaceOnUse" x1={3} y1={0} x2={27} y2={0}><stop offset="0" stopColor={C.terracotta} /><stop offset=".5" stopColor={C.amber} /><stop offset="1" stopColor={C.green} /></linearGradient></defs><line x1={3} y1={7} x2={27} y2={7} stroke="url(#gk)" strokeWidth={8} strokeLinecap="round" /></svg>, "I feel followed: walk forward to the safe place (green end)"],
     ["Data layers", glow("rgba(242,184,75,.4)", "rgba(255,236,170,1)"), "Street lights: brighter glow = better lit (map is dimmed)"],
     ["", glow("rgba(196,87,58,.2)", "rgba(196,87,58,.8)"), "Crime hotspot: stronger red = more recorded crime"],
