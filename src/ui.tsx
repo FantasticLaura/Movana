@@ -71,8 +71,8 @@ export const TILES: { id: TileId; label: string; category: import("@/types/commu
   { id: "stairs", label: "Stairs", category: "unexpected_stairs" },
   { id: "closed", label: "Path closed", category: "temporary_street_closure" },
   { id: "lighting", label: "Poor lighting", category: "broken_lighting" },
-  { id: "other", label: "Other", category: "other_infrastructure" },
   { id: "crime", label: "Crime", category: "personal_safety_concern" },
+  { id: "other", label: "Other", category: "other_infrastructure" },
 ];
 
 /* Map pin look (circle r17 + white ring + icon), per kind */
